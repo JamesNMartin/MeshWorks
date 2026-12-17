@@ -28,6 +28,19 @@ fragment float4 gridFragment(GridOut in [[stage_in]]) {
     base = mix(base,float3(0.45,0.72,0.62),1.0-smoothstep(0.25,1.6,axis.x));
     return float4(mix(bg,base,fade),1);
 }
+struct DecalV { float3 p; float2 uv; };
+struct DecalOut { float4 pos [[position]]; float2 uv; float slice; };
+vertex DecalOut decalVertex(uint i [[vertex_id]], constant float4x4 &m [[buffer(1)]],
+                            constant float4 &plane [[buffer(2)]], device const DecalV *v [[buffer(0)]]) {
+    return {m*float4(v[i].p,1),v[i].uv,dot(plane,float4(v[i].p,1))};
+}
+fragment float4 decalFragment(DecalOut in [[stage_in]], texture2d<float> t [[texture(0)]]) {
+    if (in.slice > 0.00001) discard_fragment();
+    constexpr sampler s(filter::linear,address::clamp_to_edge);
+    float4 c = t.sample(s,in.uv);
+    if (c.a < 0.03) discard_fragment();
+    return c;
+}
 struct Vertex { float3 p, color, normal; };
 struct Out { float4 pos [[position]]; float3 color, normal; float slice; };
 vertex Out project(uint i [[vertex_id]], constant float4x4 &m [[buffer(1)]],
@@ -42,27 +55,60 @@ vertex Out project(uint i [[vertex_id]], constant float4x4 &m [[buffer(1)]],
     } else { pos.z -= 0.000002; }
     return {pos,v.color,normal,dot(plane,float4(v.p,1))};
 }
-fragment float4 shade(Out v [[stage_in]]) {
+struct ShadeOut { float4 color [[color(0)]]; float depth [[depth(any)]]; };
+// Back-facing pixels sit 0.2 mm further away, so where two surfaces
+// coincide (a cut wall on a boss wall, touching bodies) the front one
+// always wins instead of speckling.
+ShadeOut lit(Out v,float4 c) {
+    float push = (length_squared(v.normal) > 0.1 && v.normal.z < 0.0) ? 0.000004 : 0.0;
+    return {c,v.pos.z+push};
+}
+fragment ShadeOut shade(Out v [[stage_in]]) {
+    if (v.color.x < -2.5) {
+        // Zebra stripes from the smooth view-space normal.
+        if (v.slice > 0.00001) discard_fragment();
+        float3 n = length_squared(v.normal) > 0.1 ? normalize(v.normal) : float3(0,0,1);
+        float s = fract((n.y*0.85+n.x*0.35)*7.0);
+        return lit(v,s < 0.5 ? float4(0.08,0.08,0.1,1) : float4(0.97,0.97,0.98,1));
+    }
     if (v.color.x < 0.0) {
-        if (v.color.x < -1.5) return float4(0.48,0.20,0.05,1);
+        if (v.color.x < -1.5) return lit(v,float4(0.48,0.20,0.05,1));
         float stripe = fract((v.pos.x+v.pos.y)/26.0);
         float tint = smoothstep(0.05,0.13,abs(stripe-0.5));
-        return float4(mix(float3(0.91,0.46,0.12),float3(1.0,0.80,0.52),tint),1);
+        return lit(v,float4(mix(float3(0.91,0.46,0.12),float3(1.0,0.80,0.52),tint),1));
     }
     if (v.slice > 0.00001) discard_fragment();
-    if(length_squared(v.normal)<0.1) return float4(v.color,1);
+    if(length_squared(v.normal)<0.1) return lit(v,float4(v.color,1));
     float3 n = normalize(v.normal);
     float3 light = normalize(float3(-0.45,0.72,0.55));
     float diffuse = max(0.0f,dot(n,light));
     float gloss = pow(max(0.0f,dot(n,normalize(light+float3(0,0,1)))),32.0f);
     float rim = pow(1.0f-abs(n.z),3.0f);
-    return float4(v.color*(0.56+0.46*diffuse)+0.16*gloss+0.07*rim,1);
+    return lit(v,float4(v.color*(0.56+0.46*diffuse)+0.16*gloss+0.07*rim,1));
 }
 """
 
 final class Viewport: MTKView, MTKViewDelegate, UIGestureRecognizerDelegate {
     private var pipeline: MTLRenderPipelineState!
     private var gridPipeline: MTLRenderPipelineState!
+    private var decalPipeline: MTLRenderPipelineState!
+    private var decalDepth: MTLDepthStencilState!
+    private var decalDraws:[(MTLBuffer,MTLTexture,Int)] = []
+    /// Decals drawn on the model (images on faces).
+    var decals:[Decal] = [] { didSet { if oldValue != decals { uploadDecals() } } }
+    private func uploadDecals() {
+        guard let gpu = device else { return }
+        let loader = MTKTextureLoader(device:gpu)
+        struct DV { var p:V; var uv:SIMD2<Float> }
+        decalDraws = decals.compactMap { d in
+            // Trimmed to the faces it sits on (holes and edges cut it).
+            let verts = d.mesh(on:faces).map { DV(p:$0.p,uv:$0.uv) }
+            guard !verts.isEmpty, let texture = try? loader.newTexture(data:d.png,options:[.SRGB:false,.origin:MTKTextureLoader.Origin.topLeft]),
+                  let buffer = gpu.makeBuffer(bytes:verts,length:MemoryLayout<DV>.stride*verts.count) else { return nil }
+            return (buffer,texture,verts.count)
+        }
+        setNeedsDisplay()
+    }
     var gridPlane: Plane? { didSet { if oldValue != gridPlane { setNeedsDisplay() } } }
     var showGrid = true { didSet { setNeedsDisplay() } }
     var workingBounds: CGRect? { didSet { if oldValue != workingBounds { setNeedsDisplay() } } }
@@ -92,7 +138,7 @@ final class Viewport: MTKView, MTKViewDelegate, UIGestureRecognizerDelegate {
         }
         setNeedsDisplay()
     }
-    private var edges = [(V,V)]()
+    private(set) var edges = [(V,V)]()
     private var normals = SurfaceNormals([])
     private(set) var faces = [Face]()
     private(set) var volume: Float = 0
@@ -102,6 +148,7 @@ final class Viewport: MTKView, MTKViewDelegate, UIGestureRecognizerDelegate {
         edges = boundaries
         self.volume = volume
         upload()
+        if !decals.isEmpty { uploadDecals() }
     }
     var selected: Int? { didSet { clearHandle(); upload() } }
     // The editor projects the original feature edges even when the
@@ -177,6 +224,56 @@ final class Viewport: MTKView, MTKViewDelegate, UIGestureRecognizerDelegate {
         return length(v) < 0.2 ? P(0,-1) : v
     }
     var updateDimensions:(()->Void)?
+    /// 3D spline handles shown for dragging: each curve point and its
+    /// handle tip (world). Dragging a tip moves it in the screen plane.
+    var splineEdit: [(point:V,tip:V)] = [] { didSet { layoutSplineHandles() } }
+    var onSplineTip: ((Int,V)->Void)?
+    private var splineDots: [UIView] = []
+    private let splineLines = CAShapeLayer()
+    private var splineDragStart: V?
+    private func layoutSplineHandles() {
+        while splineDots.count < splineEdit.count {
+            let dot = UIView(frame:CGRect(x:0,y:0,width:30,height:30))
+            let inner = UIView(frame:CGRect(x:7,y:7,width:16,height:16))
+            inner.backgroundColor = .systemOrange; inner.layer.cornerRadius = 8
+            inner.layer.borderColor = UIColor.white.cgColor; inner.layer.borderWidth = 2
+            inner.isUserInteractionEnabled = false
+            dot.addSubview(inner)
+            dot.accessibilityLabel = "Spline handle"
+            dot.addGestureRecognizer(UIPanGestureRecognizer(target:self,action:#selector(splineDrag)))
+            addSubview(dot); splineDots.append(dot)
+        }
+        while splineDots.count > splineEdit.count { splineDots.removeLast().removeFromSuperview() }
+        if splineLines.superlayer == nil {
+            splineLines.strokeColor = UIColor.systemOrange.cgColor
+            splineLines.lineWidth = 2; splineLines.fillColor = nil
+            layer.addSublayer(splineLines)
+        }
+        let path = UIBezierPath()
+        for (k,e) in splineEdit.enumerated() {
+            splineDots[k].tag = k
+            splineDots[k].center = screen(e.tip)
+            path.move(to:screen(e.point)); path.addLine(to:screen(e.tip))
+        }
+        splineLines.path = path.cgPath
+    }
+    @objc private func splineDrag(_ g:UIPanGestureRecognizer) {
+        guard let k = g.view?.tag, splineEdit.indices.contains(k) else { return }
+        switch g.state {
+        case .began: splineDragStart = splineEdit[k].tip
+        case .changed, .ended:
+            guard let start = splineDragStart else { return }
+            let t = g.translation(in:self)
+            let (x,y,_) = axes
+            // Screen right is +x, screen down is −y (see `projected`).
+            let tip = start+(x*Float(t.x)-y*Float(t.y))/scale
+            splineEdit[k].tip = tip
+            if g.state == .ended { splineDragStart = nil; onSplineTip?(k,tip) }
+        default:
+            if let start = splineDragStart { splineEdit[k].tip = start }
+            splineDragStart = nil
+        }
+    }
     func projected(_ direction:V) -> P {
         let (x,y,_) = axes
         return P(dot(x,direction),-dot(y,direction))*scale
@@ -195,7 +292,7 @@ final class Viewport: MTKView, MTKViewDelegate, UIGestureRecognizerDelegate {
         let screen = P(dot(p,x),-dot(p,y))*scale+P(cameraPan.x,-cameraPan.y)+normalize(dragVector)*45
         handle.center = CGPoint(x:max(viewport.minX+45,min(viewport.maxX-45,bounds.midX+CGFloat(screen.x))),
                                 y:max(viewport.minY+22,min(viewport.maxY-22,bounds.midY+CGFloat(screen.y))))
-        handle.setTitle(String(format:" %.2f mm",abs(next.depth)),for:.normal)
+        handle.setTitle(" "+DocumentUnits.current.length(Double(abs(next.depth))),for:.normal)
         handle.imageView?.transform = CGAffineTransform(rotationAngle:CGFloat(atan2(dragVector.y,dragVector.x)))
     }
     @objc private func resizeGesture(_ gesture:UIPanGestureRecognizer) {
@@ -242,6 +339,9 @@ final class Viewport: MTKView, MTKViewDelegate, UIGestureRecognizerDelegate {
     var sketch: Feature? { didSet { upload() } }
     var snap = true
     var componentColors = false
+    /// Evaluate overlays: draft analysis against a pull direction, zebra stripes, or a curvature map.
+    enum Analysis: Equatable { case draft(pull:V,degrees:Float), zebra, curvature }
+    var analysis: Analysis? { didSet { upload() } }
     var warningIDs = Set<Int>()
     private let colors = [V(0.69,0.76,0.84),V(0.54,0.8,0.69),V(0.79,0.66,0.87),V(0.94,0.75,0.53),V(0.74,0.8,0.88)]
     var wire = false { didSet { upload() } }
@@ -252,6 +352,11 @@ final class Viewport: MTKView, MTKViewDelegate, UIGestureRecognizerDelegate {
         var constrained: Set<Int>
     }
     var profileFills:[(points:[V],color:V)] = [] { didSet { upload() } }
+    /// Step index → appearance colour (faces made by that step).
+    var faceColors:[Int:V] = [:] { didSet { if oldValue != faceColors { upload() } } }
+    /// Design-tree sketches not consumed by a feature, drawn as wireframe.
+    var sketchLines:[(V,V)] = [] { didSet { upload() } }
+    var planeLines:[(V,V)] = [] { didSet { upload() } }
     var overlay: LoopOverlay? { didSet { upload() } }
     var loopGesture: ((UIGestureRecognizer.State,P,Float)->Void)?
     func fitLoop(_ points:[P]) {
@@ -329,11 +434,30 @@ final class Viewport: MTKView, MTKViewDelegate, UIGestureRecognizerDelegate {
         zoom = min(100,93/max(length(hi-lo),0.1))
         setNeedsDisplay()
     }
+    /// Zoom that makes the box's on-screen outline fill 88% of the free
+    /// model area (its projection, not its 3D diagonal, so flat parts seen
+    /// at an angle aren't shown small).
+    private func fittedZoom(_ lo:V,_ hi:V) -> Float {
+        let (x,y,_) = axes
+        var ex = (Float.infinity,-Float.infinity), ey = ex
+        for i in 0..<8 {
+            let c = V(i&1 == 0 ? lo.x : hi.x,i&2 == 0 ? lo.y : hi.y,i&4 == 0 ? lo.z : hi.z)
+            ex = (min(ex.0,dot(c,x)),max(ex.1,dot(c,x)))
+            ey = (min(ey.0,dot(c,y)),max(ey.1,dot(c,y)))
+        }
+        let w = Float(viewport.width), h = Float(viewport.height)
+        guard w > 1, h > 1 else { return min(100,78/max(length(hi-lo),0.1)) }
+        let px = min(w*0.88/max(ex.1-ex.0,0.1),h*0.88/max(ey.1-ey.0,0.1))
+        return max(0.005,min(100,px*100/min(w,h)))
+    }
     func fit() {
         pan = .zero
         let (lo,hi) = faces.bounds
         focus = faces.isEmpty ? (sketch?.origin ?? .zero) : (lo+hi)/2
-        zoom = faces.isEmpty ? 1 : min(100,78/max(length(hi-lo),0.1))
+        zoom = faces.isEmpty ? 1 : fittedZoom(lo,hi)
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("-MeshWorksZOOM3") { zoom *= 3 }
+        #endif
         setNeedsDisplay()
     }
 
@@ -367,6 +491,19 @@ final class Viewport: MTKView, MTKViewDelegate, UIGestureRecognizerDelegate {
         desc.vertexFunction = lib.makeFunction(name:"gridVertex")
         desc.fragmentFunction = lib.makeFunction(name:"gridFragment")
         gridPipeline = try gpu.makeRenderPipelineState(descriptor:desc)
+        desc.vertexFunction = lib.makeFunction(name:"decalVertex")
+        desc.fragmentFunction = lib.makeFunction(name:"decalFragment")
+        desc.colorAttachments[0].isBlendingEnabled = true
+        desc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+        desc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+        desc.colorAttachments[0].sourceAlphaBlendFactor = .one
+        desc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        decalPipeline = try gpu.makeRenderPipelineState(descriptor:desc)
+        desc.colorAttachments[0].isBlendingEnabled = false
+        let dds = MTLDepthStencilDescriptor()
+        dds.depthCompareFunction = .lessEqual
+        dds.isDepthWriteEnabled = false
+        decalDepth = gpu.makeDepthStencilState(descriptor:dds)
         let ds = MTLDepthStencilDescriptor()
         ds.depthCompareFunction = .lessEqual
         ds.isDepthWriteEnabled = true
@@ -402,12 +539,24 @@ final class Viewport: MTKView, MTKViewDelegate, UIGestureRecognizerDelegate {
     }
     private func upload() {
         var v = [Vertex]()
+        // Curvature colours: red at radii ≤ 1% of the model's size.
+        let tightRadius:Float = analysis == .curvature && !faces.isEmpty ? { let b = faces.bounds; return length(b.high-b.low)*0.01 }() : 1
         if !wire && sketch == nil {
             for f in faces {
                 var c = colors[(componentColors ? f.id : f.bodySlot) % colors.count]
+                if !componentColors, let a = faceColors[f.id] ?? f.sourceID.flatMap({ faceColors[$0] }) { c = a }
                 if isNavigator { c = V(0.93,0.96,1.0) }
                 if selected == f.id { c = V(0.22,0.63,1) }
                 if warningIDs.contains(f.id) { c = V(1,0.29,0.21) }
+                switch analysis {
+                case .zebra: c = V(-3,0,0)
+                case .curvature: c = Curvature.color(Curvature.of(f,normals:normals),tight:max(0.5,tightRadius))
+                case .draft(let pull,let degrees):
+                    // Draft = angle of the face away from parallel to the pull.
+                    let draft = asin(max(-1,min(1,dot(normalize(f.normal),normalize(pull)))))*180/Float.pi
+                    c = draft >= degrees ? V(0.20,0.70,0.32) : draft <= -degrees ? V(0.86,0.24,0.22) : V(0.96,0.78,0.18)
+                case nil: break
+                }
                 for t in f.triangles { for p in t { v.append(Vertex(p:p,color:c,normal:normals.at(p,on:f))) } }
             }
         }
@@ -422,6 +571,10 @@ final class Viewport: MTKView, MTKViewDelegate, UIGestureRecognizerDelegate {
             v.append(Vertex(p:b,color:c))
         }
         for (a,b) in edges { line(a,b,V(0.15,0.23,0.31)) }
+        if !isNavigator {
+            for (a,b) in sketchLines { line(a,b,V(0.05,0.38,0.95)) }
+            for (a,b) in planeLines { line(a,b,V(0.93,0.55,0.12)) }
+        }
         if let s = sketch {
             for i in -50...50 {
                 let a = Float(i*5)
@@ -432,6 +585,16 @@ final class Viewport: MTKView, MTKViewDelegate, UIGestureRecognizerDelegate {
             if let overlay {
                 let pts = overlay.sketch.points
                 func point(_ p: P) -> V { s.map(V(p.x,p.y,s.offset)) }
+                // Centerlines: long-dash construction geometry.
+                for c in overlay.sketch.construction ?? [] {
+                    let total = max(c.length,0.001), dash = 9/scale, gap = 5/scale
+                    var t:Float = 0
+                    while t < total {
+                        let a = c.a+(c.b-c.a)*(t/total), b = c.a+(c.b-c.a)*(min(t+dash,total)/total)
+                        line(point(a),point(b),c.reference == true ? V(0.55,0.55,0.6) : V(0.85,0.45,0.1))
+                        t += dash+gap
+                    }
+                }
                 let blue = V(0,0.32,0.95)
                 let orange = V(0.95,0.35,0)
                 for i in pts.indices {
@@ -446,11 +609,15 @@ final class Viewport: MTKView, MTKViewDelegate, UIGestureRecognizerDelegate {
                             }
                         }
                         if overlay.selected == i {
-                            let mid = path.count == 2 ? (path[0]+path[1])/2 : path[path.count/2]
-                            for n in -10...10 {
-                                let h = Float(n)*0.48/scale
-                                let w = 5/scale-abs(h)
-                                line(point(mid+P(-w,h)),point(mid+P(w,h)),orange)
+                            // Spline: a diamond on every through-point to drag;
+                            // otherwise the single bend handle at the middle.
+                            let handles = overlay.sketch.edges[i].spline ?? [path.count == 2 ? (path[0]+path[1])/2 : path[path.count/2]]
+                            for mid in handles {
+                                for n in -10...10 {
+                                    let h = Float(n)*0.48/scale
+                                    let w = 5/scale-abs(h)
+                                    line(point(mid+P(-w,h)),point(mid+P(w,h)),orange)
+                                }
                             }
                         }
                     }
@@ -486,6 +653,7 @@ final class Viewport: MTKView, MTKViewDelegate, UIGestureRecognizerDelegate {
         guard bounds.width > 0, bounds.height > 0, let pass = currentRenderPassDescriptor, let drawable = currentDrawable,
               let cmd = queue.makeCommandBuffer(), let enc = cmd.makeRenderCommandEncoder(descriptor:pass) else { return }
         positionHandle()
+        if !splineEdit.isEmpty { layoutSplineHandles() }
         if let p = sketch?.plane { cameraChanged?(p == .right ? .pi/2 : 0,p == .top ? .pi/2 : 0) }
         else { cameraChanged?(yaw,pitch) }
         let (x,y,z) = axes
@@ -518,6 +686,17 @@ final class Viewport: MTKView, MTKViewDelegate, UIGestureRecognizerDelegate {
             if sketch == nil { enc.setDepthStencilState(depth) }
             if triangles > 0 { enc.drawPrimitives(type:.triangle,vertexStart:0,vertexCount:triangles) }
             if total > triangles { enc.drawPrimitives(type:.line,vertexStart:triangles,vertexCount:total-triangles) }
+            if sketch == nil, !decalDraws.isEmpty {
+                enc.setRenderPipelineState(decalPipeline)
+                enc.setDepthStencilState(decalDepth)
+                for (vb,texture,count) in decalDraws {
+                    enc.setVertexBuffer(vb,offset:0,index:0)
+                    enc.setFragmentTexture(texture,index:0)
+                    enc.drawPrimitives(type:.triangle,vertexStart:0,vertexCount:count)
+                }
+                enc.setRenderPipelineState(pipeline)
+                enc.setDepthStencilState(depth)
+            }
             if let sectionBuffer {
                 enc.setVertexBuffer(sectionBuffer,offset:0,index:0)
                 if sectionTriangles > 0 { enc.drawPrimitives(type:.triangle,vertexStart:0,vertexCount:sectionTriangles) }
@@ -566,9 +745,13 @@ final class Viewport: MTKView, MTKViewDelegate, UIGestureRecognizerDelegate {
         return sketch != nil && snap ? point.rounded(.toNearestOrAwayFromZero) : point
     }
     #if DEBUG
-    func measureProjection(_ v:V) -> P { P(dot(v,axes.0),dot(v,axes.1)) }
     #endif
+    func measureProjection(_ v:V) -> P { P(dot(v,axes.0),dot(v,axes.1)) }
     var onMeasure:((P)->Void)?
+    /// Screen points per model unit at the current zoom, for snap radii.
+    var pointsPerUnit:Float { scale }
+    /// Projected coordinates and depth toward the viewer, matching onMeasure taps.
+    func measureView(_ v:V) -> (P,Float) { let (x,y,z) = axes; return (P(dot(v,x),dot(v,y)),dot(v,z)) }
     func rulerHit(_ p:P,_ edges:[RulerSegment],mode:Int) -> (V,V,RulerSegment?)? {
         if mode == 2 {
             let (face,point) = hitTestModel(p)

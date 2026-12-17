@@ -156,6 +156,8 @@ extension Editor {
                 startSketch(quickShape)
             }
         }
-        present(UINavigationController(rootViewController:editor),animated:true)
+        let nav = UINavigationController(rootViewController:editor)
+        nav.modalPresentationStyle = .fullScreen
+        present(nav,animated:true)
     }
 }

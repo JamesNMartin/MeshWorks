@@ -31,6 +31,27 @@ extension Editor {
         case rows = "Rows", rowPitch = "Row pitch", heading = "Direction"
         case pivotX = "Center X", pivotY = "Center Y"
         case span = "Span", rise = "Row span"
+        /// Name used when this dimension is bound to an equation.
+        var binding:String? {
+            switch self {
+            case .width,.diameter: "width"
+            case .height: "height"
+            case .depth: "depth"
+            case .offset: "offset"
+            case .x: "x"
+            case .y: "y"
+            case .angle: "angle"
+            case .sweep: "sweep"
+            case .wall: "wall"
+            case .draft: "draft"
+            case .copies: "count"
+            case .spacing: "spacing"
+            default: nil
+            }
+        }
+        /// Lengths follow the document units; angles and counts do not.
+        var isLength:Bool { unit == " mm" }
+        var displayUnit:String { isLength ? " "+DocumentUnits.current.length.symbol : unit }
         var unit:String {
             switch self {
             case .angle,.arc,.sweep,.draft,.included,.sketchAngle,.heading: return "°"
@@ -79,7 +100,25 @@ extension Editor {
     private let restoreCamera:()->Void
     private let inputBodies:BodyLayout
     private let bodyCaption = UILabel()
+    /// SolidWorks-style docked settings for plain extrusions on wide screens.
+    private(set) var propertyPanel:PropertyPanel?
+    private var showsPropertyPanel:Bool {
+        let f = feature
+        return editor.view.safeAreaLayoutGuide.layoutFrame.width > 740 && mode == .size &&
+            f.mirror == nil
+    }
+    func update(_ body:(inout Feature)->Void) { change(body) }
+    /// Up to body targets for this feature, with menu items.
+    /// Every body before this feature (Boolean tool names).
+    var bodiesBefore:[(id:UUID,name:String)] { editor.part.bodies(before:index) }
+    var bodyTargets:[(id:UUID,name:String)] { editor.part.bodies(before:index).filter { $0.id != feature.bodyID || feature.cut } }
+    func upToBody(_ id:UUID) { change { $0.endCondition = .upToBody; $0.upToBody = id; $0.upTo = nil } }
+    func beginUpTo(_ extent:Feature.Extent) { pickingUpTo = extent; refresh() }
+    var isPickingUpTo:Bool { pickingUpTo != nil }
+    func showMessage(_ text:String) { editor.message(text) }
     private var choosingTarget:Bool?
+    /// Waiting for a tap on the model to set an Up to vertex / surface target.
+    private var pickingUpTo:Feature.Extent?
     private var errorText:String?
     private var previewReady = false
     var feature:Feature
@@ -171,6 +210,7 @@ extension Editor {
         editor.view.addSubview(bodyCaption)
         canvas.updateDimensions = { [weak self] in self?.position() }
         field.keyboardType = .decimalPad
+        CalculatorPad.attach(to:field)
         field.font = .monospacedDigitSystemFont(ofSize:17,weight:.medium)
         field.textAlignment = .center
         field.addAction(UIAction { [weak self] _ in self?.finishEntry() },for:.editingDidEndOnExit)
@@ -187,6 +227,8 @@ extension Editor {
         field.resignFirstResponder()
         bodyCaption.removeFromSuperview()
         bar.removeFromSuperview()
+        propertyPanel?.removeFromSuperview()
+        propertyPanel = nil
         editor.pending = nil
         editor.direct = nil
         editor.view.setNeedsLayout()
@@ -210,6 +252,24 @@ extension Editor {
         if feature.createsBody || feature.boolean != nil { editor.isolatedBody = nil }
         editor.commit(steps,fit:editor.part.isEmpty)
     }
+    func keepSketch() {
+        var s = feature
+        s.sketchOnly = true
+        s.body = nil
+        s.material = nil
+        s.cut = false
+        s.revolution = nil
+        s.endCondition = nil
+        s.mirror = nil
+        s.treatment = nil
+        s.draft = nil
+        s.count = 1
+        s.patternLayout = nil
+        s.patternArc = nil
+        guard s.valid else { invalid(); return }
+        feature = s
+        editor.commit(steps)
+    }
     private func invalid() {
         if feature.hole != nil {
             editor.message("Check the head diameter and seat depth. The head must be wider than the bore and shallower than a blind hole.")
@@ -230,7 +290,7 @@ extension Editor {
         editor.message("Check dimensions, edge treatments and linked faces. Slots need width ≥ height. Revolved profiles must stay on one side of the Y axis.")
     }
     func flip() {
-        guard feature.hole == nil,feature.boolean == nil,feature.shell == nil, input == nil else { return }
+        guard feature.hole == nil,feature.boolean == nil,feature.shell == nil,!feature.isSketch, input == nil else { return }
         change {
             if $0.createsBody {
                 $0.body = inputBodies.available.first
@@ -244,6 +304,18 @@ extension Editor {
         var next = feature
         body(&next)
         guard next.valid else { invalid(); return }
+        if next.endCondition?.isUpTo == true || next.endCondition == .upToNext || next.endCondition == .upToBody || next.endCondition2 == .upToNext {
+            // Depth comes from the target, resolved the same way as on save.
+            var trial = editor.part
+            let i = index ?? trial.count
+            if index == nil { trial.append(next) } else { trial[i] = next }
+            guard let resolved = trial.supported()?.steps[i] else {
+                editor.message(next.endCondition2 == .upToNext && next.endCondition != .upToNext ? "Direction 2 has nothing to stop at: no earlier solid face lies behind the sketch center." : next.endCondition == .upToNext ? "Nothing to stop at: no earlier solid face lies ahead of the sketch center. Try Reverse Direction." : next.endCondition == .upToBody ? "That body isn't ahead of the sketch center. Pick another body or try Reverse Direction." : "That target can't end this extrusion. Pick a vertex or a flat face of an earlier feature that is not parallel to the extrude direction.")
+                return
+            }
+            next.depth = resolved.depth
+            next.depth2 = resolved.depth2
+        }
         feature = next
         refresh()
         preview()
@@ -332,7 +404,9 @@ extension Editor {
                 self.rendering = false
                 if self.sequence != token { self.preview(); return }
                 if self.input == nil {
-                    (self.bar.arrangedSubviews.last as? UIButton)?.backgroundColor = ok ? .systemBlue : .systemOrange
+                    // The bar's ✓ (when there's no PropertyManager) shows
+                    // whether the preview is valid.
+                    if let ok_ = self.bar.arrangedSubviews.last as? UIButton, ok_.accessibilityLabel == "Apply" { ok_.backgroundColor = ok ? .systemBlue : .systemOrange }
                 }
                 self.errorText = error
                 self.previewReady = ok
@@ -432,6 +506,9 @@ extension Editor {
                 e.change { $0.hole = HoleSpec(kind:.simple,diameter:min(5000,f.width*1.6),recess:min(3,abs(f.depth)/3)) }
             })
         }
+        if f.canDrill && (f.hole == nil || f.hole?.isAdvanced == true || (f.hole?.kind == .simple && f.hole?.thread == nil)) {
+            items.append(action("Advanced hole (near and far side)…") { e in e.editor.askAdvancedHole(e.feature) { spec in e.change { $0.hole = spec } } })
+        }
         if f.canDraft {
             if f.draft != nil { items.append(action("Remove draft") { e in e.change { $0.draft = nil } }) }
             else { items.append(action("Draft") { $0.enableDraft() }) }
@@ -456,15 +533,49 @@ extension Editor {
                     e.change {
                         $0.endCondition = .blind
                         $0.revolution = f.revolution == nil ? 360 : nil
-                        if $0.revolution != nil, let lo = f.outline.map(\.x).min(), lo < 0, f.outline.contains(where:{ $0.x > 0 }) { $0.center.x -= lo }
+                        if $0.revolution != nil, f.sketch?.construction?.isEmpty == false { $0.revolveAxis = 0 }
+                        else if $0.revolution == nil { $0.revolveAxis = nil }
+                        if $0.revolution != nil, $0.revolveAxis == nil, let lo = f.outline.map(\.x).min(), lo < 0, f.outline.contains(where:{ $0.x > 0 }) { $0.center.x -= lo }
                     }
                 })
             }
+            if f.revolution != nil, let lines = f.sketch?.construction, !lines.isEmpty {
+                // SolidWorks Axis of Revolution: any sketch centerline.
+                var axes = [action("Sketch vertical axis",f.revolveAxis == nil) { e in e.change { $0.revolveAxis = nil } }]
+                for k in lines.indices {
+                    axes.append(action("Centerline \(k+1)",f.revolveAxis == k) { e in e.change { $0.revolveAxis = k } })
+                }
+                items.append(UIMenu(title:"Axis of revolution",image:UIImage(systemName:"rotate.3d"),children:axes))
+            }
             if f.revolution == nil {
-                let extents = Feature.Extent.allCases.filter { ($0 != .through || (f.cut && f.draft == nil)) && ($0 != .symmetric || f.hole == nil) }
-                items.append(UIMenu(title:(f.endCondition ?? .blind).rawValue,children:extents.map { extent in
-                    action(extent.rawValue,(f.endCondition ?? .blind) == extent) { e in e.change { $0.endCondition = extent } }
-                }))
+                let extents = Feature.Extent.allCases.filter { !$0.isUpTo && $0 != .upToBody && ($0 != .through || (f.cut && f.draft == nil)) && ($0 != .symmetric || (f.hole == nil && f.depth2 == nil)) && ($0 != .upToNext || f.hole == nil) }
+                var conditions:[UIMenuElement] = extents.map { extent in
+                    action(extent.rawValue,(f.endCondition ?? .blind) == extent) { e in e.change { $0.endCondition = extent; $0.upTo = nil; $0.upToBody = nil } }
+                }
+                if f.hole == nil {
+                    let targets = bodyTargets
+                    if !targets.isEmpty {
+                        conditions.append(UIMenu(title:"Up to body",children:targets.map { t in
+                            action(t.name,f.endCondition == .upToBody && f.upToBody == t.id) { e in e.upToBody(t.id) }
+                        }))
+                    }
+                }
+                if f.hole == nil {
+                    for extent in [Feature.Extent.upToVertex,.upToSurface,.offsetFromSurface] {
+                        conditions.append(action(extent.rawValue+"…",f.endCondition == extent) { e in e.pickingUpTo = extent; e.refresh() })
+                    }
+                }
+                items.append(UIMenu(title:"Direction 1 · "+(f.endCondition ?? .blind).rawValue,children:conditions))
+                if f.endCondition == .offsetFromSurface {
+                    items.append(action(String(format:"Offset distance… (%.2f mm)",f.upTo?.distance ?? 0)) { $0.askOffsetDistance() })
+                }
+                if f.hole == nil && f.draft == nil && f.endCondition != .symmetric && f.endCondition != .through {
+                    items.append(action(f.depth2 == nil || f.endCondition2 == .upToNext ? "Direction 2 blind…" : String(format:"Direction 2 · %.2f mm…",f.depth2 ?? 0)) { $0.askDirection2() })
+                    items.append(action("Direction 2 up to next",f.endCondition2 == .upToNext) { e in e.change { $0.depth2 = $0.depth2 ?? 1; $0.endCondition2 = .upToNext } })
+                }
+                if f.canShell && f.shell == nil {
+                    items.append(action("Thin feature…") { $0.askThin() })
+                }
                 if f.endCondition != .through || f.hole != nil { items.append(action("Reverse direction") { e in e.change { $0.depth.negate() } }) }
             }
         }
@@ -499,10 +610,34 @@ extension Editor {
     private func refresh() {
         field.resignFirstResponder()
         input = nil
+        if showsPropertyPanel {
+            if propertyPanel == nil {
+                let panel = PropertyPanel(self)
+                editor.view.addSubview(panel)
+                let dock = PanelDock.property
+                dock.bounds = { [weak editor] in editor?.view.safeAreaLayoutGuide.layoutFrame ?? .zero }
+                dock.changed = { [weak editor] in editor?.view.setNeedsLayout() }
+                panel.dock = dock
+                propertyPanel = panel
+            }
+            propertyPanel?.reload()
+        } else {
+            propertyPanel?.removeFromSuperview()
+            propertyPanel = nil
+        }
         bar.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        button("Cancel","xmark") { $0.cancel() }
+        // With the PropertyManager open its ✓/✗ are the only OK/Cancel, as in SolidWorks.
+        if propertyPanel == nil { button("Cancel","xmark") { $0.cancel() } }
         if let op = feature.boolean {
             setupBoolean(op)
+            editor.view.setNeedsLayout()
+            return
+        }
+        if let extent = pickingUpTo {
+            canvas.onGuide = nil
+            canvas.onPick = { [weak self] face,hit in self?.pickUpTo(extent,face:face,hit:hit) }
+            let prompt = button(extent == .upToVertex ? "Tap a vertex on the model" : "Tap a flat face on the model") { e in e.pickingUpTo = nil; e.refresh() }
+            prompt.tintColor = .systemBlue
             editor.view.setNeedsLayout()
             return
         }
@@ -597,11 +732,19 @@ extension Editor {
             stationButton.tintColor = feature.cut ? .systemOrange : .systemBlue
             stationButton.menu = stationMenu()
             stationButton.showsMenuAsPrimaryAction = true
+        } else if feature.isSketch {
+            let tag = button("Sketch") { _ in }
+            tag.tintColor = .systemBlue
         } else {
             let op = button(feature.createsBody ? "New body" : (feature.cut ? "− Cut" : "+ Boss")) { $0.flip() }
             op.tintColor = feature.cut ? .systemOrange : .systemBlue
         }
+        if index == nil && feature.boolean == nil && feature.hole == nil && !feature.advanced && feature.shell == nil && feature.profile == nil && !feature.isSketch {
+            // Keep the profile as an independent design-tree sketch instead.
+            button("Save as sketch","pencil.and.outline") { $0.keepSketch() }
+        }
         let more = button("Feature options","ellipsis") { _ in }
+        more.isHidden = feature.isSketch
         more.menu = UIMenu(children:[UIDeferredMenuElement.uncached { [weak self] complete in
             complete(self?.options().children ?? [])
         }])
@@ -621,7 +764,7 @@ extension Editor {
                 }
             }
             if feature.advanced { keys.append(.offset) }
-            else if feature.endCondition != .through { keys.append(feature.revolution == nil ? .depth : .sweep) }
+            else if feature.endCondition != .through && feature.endCondition?.isUpTo != true && feature.endCondition != .upToNext && feature.endCondition != .upToBody { keys.append(feature.revolution == nil ? .depth : .sweep) }
             if feature.shell != nil { keys.append(.wall) }
             if feature.draft != nil { keys.append(.draft) }
             if let hole = feature.hole,hole.kind != .simple {
@@ -649,6 +792,20 @@ extension Editor {
             keys = [.x,.y,.z]
             if feature.stationCount > 3 { keys.append(.radius) }
         }
+        if feature.isSketch {
+            // A sketch has a profile and placement, but no extent.
+            keys.removeAll { [.depth,.sweep,.wall,.draft].contains($0) }
+            if feature.planeRef != nil || feature.support != nil { keys.removeAll { $0 == .offset } }
+            if keys.isEmpty { keys = [.x,.y] }
+        } else if feature.profile != nil {
+            // Linked profiles are edited in their sketch, so only the extent remains.
+            let linked:[Key] = [.width,.height,.diameter,.sketchLength,.sketchAngle,.sketchRadius,.x,.y,.angle,.offset]
+            keys.removeAll { linked.contains($0) }
+        } else if feature.planeRef != nil {
+            // The reference plane sets the start; move it to move the feature.
+            keys.removeAll { $0 == .offset }
+            if keys.isEmpty { keys = [.x,.y] }
+        }
         for key in keys {
             let b = UIButton(type:.custom)
             b.layer.cornerRadius = 13
@@ -665,7 +822,8 @@ extension Editor {
         editor.view.setNeedsLayout()
         position()
     }
-    private func confirm(_ body:@escaping(ModelEdit)->Void) {
+    private func confirm(always:Bool = false,_ body:@escaping(ModelEdit)->Void) {
+        if propertyPanel != nil && !always { return }
         let b = button("Apply","checkmark",body)
         b.backgroundColor = .systemBlue
         b.layer.cornerRadius = 20
@@ -674,14 +832,40 @@ extension Editor {
     func layout(_ safe:CGRect) {
         overlay.frame = editor.view.bounds
         leaders.frame = overlay.bounds
-        let width = min(320,safe.width-12)
+        let width = min(propertyPanel == nil || input != nil ? 320 : 230,safe.width-12)
         bar.frame = CGRect(x:safe.midX-width/2,y:safe.minY+6,width:width,height:50)
+        if let propertyPanel {
+            let w:CGFloat = 290
+            let h = min(propertyPanel.measure(width:w)+4,safe.height-12)
+            let dock = PanelDock.property
+            if !dock.dragging { propertyPanel.frame = dock.frame(in:safe,width:w,height:h,fill:false) }
+            switch dock.side {
+            case .left: bar.frame.origin.x = max(bar.frame.minX,propertyPanel.frame.maxX+12)
+            case .right: bar.frame.origin.x = min(bar.frame.minX,propertyPanel.frame.minX-12-bar.frame.width)
+            case .floating: break
+            }
+        }
         let captionWidth = min(350,safe.width-20)
         bodyCaption.frame = CGRect(x:safe.midX-captionWidth/2,y:safe.maxY-54,width:captionWidth,height:46)
         region = safe.insetBy(dx:8,dy:8)
         if !bodyCaption.isHidden { region.size.height -= 52 }
         region.origin.y += 56
         region.size.height -= 56
+        if let propertyPanel, PanelDock.property.side == .left {
+            let shift = propertyPanel.frame.maxX+8-region.minX
+            if shift > 0 { region.origin.x += shift; region.size.width -= shift }
+            if var work = canvas.workingBounds {
+            let move = propertyPanel.frame.maxX+12-work.minX
+            if move > 0 { work.origin.x += move; work.size.width = max(130,work.width-move); canvas.workingBounds = work }
+            }
+        } else if let propertyPanel, PanelDock.property.side == .right {
+            let cut = region.maxX-(propertyPanel.frame.minX-8)
+            if cut > 0 { region.size.width -= cut }
+            if var work = canvas.workingBounds {
+                let trim = work.maxX-(propertyPanel.frame.minX-12)
+                if trim > 0 { work.size.width = max(130,work.width-trim); canvas.workingBounds = work }
+            }
+        }
         position()
     }
     private func geometry(_ key:Key) -> (V,V) {
@@ -833,8 +1017,8 @@ extension Editor {
         for key in keys {
             guard let b = labels[key] else { continue }
             let value = dimension(key,feature)
-            let number = String(format:"%.3f",value).replacingOccurrences(of:"\\.?0+$",with:"",options:.regularExpression)
-            let title = key.rawValue+" "+number+key.unit
+            let number = key.isLength ? DocumentUnits.current.length(Double(value),symbol:false) : String(format:"%.3f",value).replacingOccurrences(of:"\\.?0+$",with:"",options:.regularExpression)
+            let title = key.rawValue+" "+number+key.displayUnit
             if b.currentTitle != title { b.setTitle(title,for:.normal) }
             b.accessibilityHint = "Drag to change or tap to type a value"
             let (point,axis) = geometry(key)
@@ -881,28 +1065,74 @@ extension Editor {
         bar.arrangedSubviews.forEach { $0.removeFromSuperview() }
         button("Back","xmark") { $0.refresh() }
         let caption = UILabel()
-        caption.text = key.rawValue+key.unit
+        caption.text = key.rawValue+key.displayUnit
         caption.font = .systemFont(ofSize:14,weight:.semibold)
         caption.setContentCompressionResistancePriority(.required,for:.horizontal)
         bar.addArrangedSubview(caption)
         field.textColor = .label
         let value = dimension(key,feature)
-        field.text = String(fromStart ? abs(value) : value)
+        let shown = fromStart ? abs(value) : value
+        field.text = key.isLength ? String(format:"%g",DocumentUnits.current.toDisplay(mm:Double(shown))) : String(shown)
+        if let name = key.binding, let expression = feature.bindings?[name] { field.text = "="+expression }
+        // Punctuation keyboard so "=expression" bindings can be typed.
+        field.keyboardType = .numbersAndPunctuation
+        if !(field.inputView is CalculatorPad) { CalculatorPad.attach(to:field) }
         bar.addArrangedSubview(field)
         button("Change sign","plus.forwardslash.minus") { e in
             let s = e.field.text ?? ""
             e.field.text = s.hasPrefix("-") ? String(s.dropFirst()) : "-"+s
         }
-        confirm { $0.finishEntry() }
+        confirm(always:true) { $0.finishEntry() }
         field.becomeFirstResponder()
         field.selectAll(nil)
     }
+    /// Type text into a dimension (as its on-model label would) and confirm
+    /// it: the PropertyManager's fields and the walkthrough checks use this.
+    func enter(_ text:String,for key:Key) {
+        exact(key)
+        field.text = text
+        finishEntry()
+    }
+    /// Hole Wizard type: plain, counterbore, countersink or a metric tap.
+    func setHoleType(_ kind:HoleSpec.Kind?,thread:HoleSpec.MetricThread? = nil) {
+        guard let hole = feature.hole else { return }
+        change { f in
+            if let thread {
+                f.width = thread.tapDrill; f.height = thread.tapDrill
+                f.hole?.kind = .simple; f.hole?.thread = thread
+                f.hole?.threadDepth = min(abs(f.depth),2*thread.major)
+            } else if let kind {
+                f.hole?.kind = kind; f.hole?.thread = nil; f.hole?.threadDepth = nil
+                if hole.diameter <= f.width { f.hole?.diameter = min(5000,f.width*1.6) }
+            }
+        }
+    }
     private func finishEntry() {
-        guard let key = input, let value = Float((field.text ?? "").replacingOccurrences(of:",",with:".")),
-              let next = updated(feature,key,value,fromStart:fixedEnd) else {
+        let text = (field.text ?? "").trimmingCharacters(in:.whitespaces)
+        func reject() {
             field.textColor = .systemRed
             field.selectAll(nil)
+        }
+        guard let key = input else { return }
+        if text.hasPrefix("=") {
+            // "=expression" binds this dimension to the part's global variables.
+            let expression = String(text.dropFirst()).trimmingCharacters(in:.whitespaces)
+            guard let name = key.binding, let env = editor.variableValues(),
+                  let value = try? Expression.evaluate(expression,env),
+                  var next = updated(feature,key,Float(value)*(Feature.isLengthBinding(name) ? Feature.currentBindingUnit ?? 1 : 1),fromStart:fixedEnd) else { reject(); return }
+            next.bindings = (next.bindings ?? [:]).merging([name:expression]) { $1 }
+            next.bindingUnit = Feature.currentBindingUnit
+            feature = next
+            refresh()
+            preview()
             return
+        }
+        let parsed = key.isLength ? DocumentUnits.current.parseLength(text).map { Float($0) } : DocumentUnits.parseNumber(text).map { Float($0) }
+        guard let value = parsed,
+              var next = updated(feature,key,value,fromStart:fixedEnd) else { reject(); return }
+        if let name = key.binding, next.bindings?[name] != nil {
+            next.bindings?[name] = nil
+            if next.bindings?.isEmpty == true { next.bindings = nil }
         }
         feature = next
         refresh()
@@ -992,6 +1222,13 @@ extension Editor {
         guard input == nil, let key = keys.first(where:{ labels[$0] === gesture.view }) else { return }
         switch gesture.state {
         case .began:
+            // A dimension driven by an equation can't be dragged (as in
+            // SolidWorks): say so instead of snapping back on release.
+            if let name = key.binding, let expression = feature.bindings?[name] {
+                gesture.isEnabled = false; gesture.isEnabled = true
+                showMessage("\(key.rawValue) is driven by the equation =\(expression). Tap the dimension and type a number to unbind it, or change the equation in Equations.")
+                return
+            }
             original = feature
             dragAxis = canvas.projected(geometry(key).1)
             if length(dragAxis) < 0.35 { dragAxis = P(0,-2) }
@@ -1047,6 +1284,70 @@ extension ModelEdit {
         editor.message("This finish does not fit the profile. Try the detailed edge editor for individual edges.")
     }
 
+    private func pickUpTo(_ extent:Feature.Extent,face:Face?,hit:V) {
+        guard let face, editor.part.indices.contains(face.id), face.id != index else { return }
+        var target = Feature.UpTo()
+        if extent == .upToVertex {
+            // Nearest face corner or sketch snap point to the tap.
+            var best = face.points.min { length($0-hit) < length($1-hit) } ?? hit
+            for snap in editor.part.measureSnaps(names:{ _ in "" }) where length(snap.point-hit) < length(best-hit) { best = snap.point }
+            target.point = best
+        } else {
+            guard let link = editor.sketchBase(face.id,hit,face.normal,.rectangle)?.support else {
+                editor.message("Pick a flat face of an extruded feature. Curved, revolved and Boolean faces can't be targets yet.")
+                return
+            }
+            target.face = link
+            target.distance = extent == .offsetFromSurface ? (feature.upTo?.distance ?? 1) : nil
+        }
+        pickingUpTo = nil
+        change { $0.endCondition = extent; $0.upTo = target }
+        refresh()
+    }
+    private func askNumber(_ title:String,_ message:String,_ value:Float,_ body:@escaping(ModelEdit,Float)->Void) {
+        let alert = UIAlertController(title:title,message:message,preferredStyle:.alert)
+        alert.addTextField { $0.keyboardType = .decimalPad; $0.text = String(format:"%.2f",value) }
+        alert.addAction(UIAlertAction(title:"Cancel",style:.cancel))
+        alert.addAction(UIAlertAction(title:"OK",style:.default) { [weak self,weak alert] _ in
+            guard let self, let v = Float(alert?.textFields?.first?.text?.replacingOccurrences(of:",",with:".") ?? "") else { return }
+            body(self,v)
+        })
+        editor.present(alert,animated:true)
+    }
+    func askOffsetDistance() {
+        askNumber("Offset from surface","Stop this distance before the target face, in mm.",feature.upTo?.distance ?? 1) { e,v in
+            e.change { $0.upTo?.distance = abs(v) }
+        }
+    }
+    func askDirection2() {
+        askNumber("Direction 2","Blind depth on the other side of the sketch plane, in mm. Enter 0 to remove.",feature.depth2 ?? 5) { e,v in
+            e.change { $0.depth2 = abs(v) < 0.01 ? nil : abs(v); $0.endCondition2 = nil }
+        }
+    }
+    func askThin() {
+        askNumber("Thin feature","Wall thickness in mm. The profile becomes a wall open at both ends.",min(1,min(feature.width,feature.height)/4)) { e,v in
+            e.change { $0.shell = Shell(thickness:abs(v),opening:.both) }
+        }
+    }
+    #if DEBUG
+    func debugUpTo(_ extent:Feature.Extent,_ target:Feature.UpTo) { change { $0.endCondition = extent; $0.upTo = target } }
+    func debugDirection2(_ d:Float) { change { $0.depth2 = d } }
+    func debugDirection2Next() { change { $0.depth2 = $0.depth2 ?? 1; $0.endCondition2 = .upToNext } }
+    #endif
+    /// Rib direction: parallel to the sketch (grows 10 mm in-plane,
+    /// thickness about the plane) or normal to it (up to next).
+    func setRibParallel(_ on:Bool) {
+        guard let t = feature.rib, (feature.ribReach != nil) != on else { return }
+        var trial = feature
+        if on {
+            trial.ribReach = 10; trial.endCondition = .symmetric; trial.depth = t; trial.draft = nil
+            guard trial.valid else { showMessage("This rib path can't grow sideways in the sketch plane."); return }
+        } else {
+            trial.ribReach = nil; trial.endCondition = .upToNext; trial.depth = 10
+            if !trial.valid { trial.endCondition = nil }
+        }
+        change { $0 = trial }
+    }
     func enableDraft() {
         guard feature.canDraft else { return }
         mode = .size
@@ -1145,6 +1446,7 @@ extension ModelEdit {
             editor.dismiss(animated:true) {
                 var next = self.feature
                 next.sweepPath = SweepPath(points:path.points.map { V($0.x,0,$0.y) },radius:next.sweepPath?.radius ?? 0)
+                next.pathRef = nil
                 guard next.valid else { self.invalid(); return }
                 self.feature = next
                 self.firstPreview = true
@@ -1243,6 +1545,20 @@ extension ModelEdit {
                 onPreview = { [self] in
                     let valid = labels[.head] != nil && labels[.recess] != nil && updated(feature,.head,4) == nil && updated(feature,.head,14) != nil
                     print("MeshWorks: hole controls",valid ? "passed" : "failed")
+                    // Hole Wizard PropertyManager: shown on wide screens; its
+                    // fields and type menu go through enter / setHoleType.
+                    let wide = editor.view.safeAreaLayoutGuide.layoutFrame.width > 740
+                    let panelOK = (propertyPanel != nil) == wide
+                    enter("14",for:.head)
+                    let headOK = feature.hole?.diameter == 14
+                    setHoleType(.countersink)
+                    let sinkOK = feature.hole?.kind == .countersink && labels[.included] != nil
+                    setHoleType(nil,thread:.m6)
+                    let tapOK = feature.hole?.thread == .m6 && feature.width == 5
+                    setHoleType(.counterbore)
+                    print("MeshWorks: hole panel",panelOK && headOK && sinkOK && tapOK ? "passed" : "failed",panelOK,headOK,sinkOK,tapOK)
+                    let hold:Double = ProcessInfo.processInfo.arguments.contains("-MeshWorksHOLD") ? 12 : 0
+                    DispatchQueue.main.asyncAfter(deadline:.now()+hold) { [self] in
                     snap("counterbore") { [self] in
                         close()
                         // Use a known part in the viewport only. Never change document history.
@@ -1260,6 +1576,7 @@ extension ModelEdit {
                                 PlaneEditor.check(from:editor)
                             }
                         }
+                    }
                     }
                 }
             }
@@ -1281,12 +1598,16 @@ extension ModelEdit {
             let next = edit.updated(edit.feature,.width,20)
             let loftOK = next?.profile(at:1).width == 20 && next?.width == 44 && edit.updated(edit.feature,.offset,22) == nil
             edit.change { $0 = next ?? loft }
+            let wide = host.view.safeAreaLayoutGuide.layoutFrame.width > 740
+            let loftPanel = (edit.propertyPanel?.titleText == "Loft") == wide
             edit.onPreview = {
                 snap("loft") {
                     let path = SweepPath(points:[.zero,V(0,0,30),V(32,0,30)],radius:10)
                     edit.convert(Feature(shape:.circle,width:8,offset:22,sweepPath:path))
                     host.canvas.onGuide?(2)
                     let sweepOK = edit.updated(edit.feature,.radius,50) == nil && edit.updated(edit.feature,.z,32)?.sweepPath?.points[1].z == 32
+                    let sweepPanel = (edit.propertyPanel?.titleText == "Sweep") == wide
+                    print("MeshWorks: loft and sweep panels",loftPanel && sweepPanel ? "passed" : "failed",edit.propertyPanel?.titleText ?? "none")
                     edit.onPreview = {
                         snap("sweep") {
                             let ok = loftOK && sweepOK && host.canvas.volume > 0 && host.part.count == initialCount && host.history.count == initialHistory
@@ -1392,6 +1713,20 @@ extension ModelEdit {
         choices.append(action("Keep tool",op.keepTool) { e in
             e.choosingTarget = nil
             e.change { $0.boolean?.keepTool.toggle() }
+        })
+        choices.append(action(op.clearance.map { String(format:"Indent clearance: %g mm…",$0) } ?? "Indent (subtract with clearance)…",op.clearance != nil) { e in
+            e.choosingTarget = nil
+            let a = UIAlertController(title:"Indent",message:"Subtracts the tool grown outward by this clearance and keeps the tool, leaving a pocket with a gap around it. Enter 0 to switch it off.",preferredStyle:.alert)
+            a.addTextField { $0.text = String(format:"%g",op.clearance ?? 0.5); $0.keyboardType = .decimalPad }
+            a.addAction(UIAlertAction(title:"Apply",style:.default) { [weak e,weak a] _ in
+                guard let e, let c = Float((a?.textFields?.first?.text ?? "").replacingOccurrences(of:",",with:".")), c >= 0, c <= 100 else { return }
+                e.change {
+                    $0.boolean?.clearance = c > 0 ? c : nil
+                    if c > 0 { $0.boolean?.operation = .subtract; $0.boolean?.keepTool = true }
+                }
+            })
+            a.addAction(UIAlertAction(title:"Cancel",style:.cancel))
+            e.editor.present(a,animated:true)
         })
         choices.append(action("Fit model") { $0.canvas.fit() })
         bodies.menu = UIMenu(children:choices)

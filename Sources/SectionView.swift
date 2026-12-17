@@ -152,7 +152,7 @@ import UIKit
         guard let result,result.complete else { return }
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("Section-\(plane.axis.rawValue).dxf")
         do {
-            try Projection.dxf(result.edges).write(to:url,options:.atomic)
+            try Projection.dxf(result.edges,units:.document).write(to:url,options:.atomic)
             let sheet = UIActivityViewController(activityItems:[url],applicationActivities:nil)
             sheet.popoverPresentationController?.sourceView = export
             editor.present(sheet,animated:true)

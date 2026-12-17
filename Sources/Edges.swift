@@ -5,7 +5,10 @@ struct Finish: Codable, Equatable {
     enum Kind: String, Codable, CaseIterable { case fillet = "Fillet", chamfer = "Chamfer" }
     var kind: Kind
     var size: Float
-    var valid: Bool { (0.01...5000).contains(size) }
+    /// Variable-radius corner fillet: radius at the far end of the edge
+    /// (`size` is the radius at the start). Corner fillets only.
+    var endSize: Float? = nil
+    var valid: Bool { (0.01...5000).contains(size) && endSize.map { (0.01...5000).contains($0) && kind == .fillet } != false }
 }
 
 struct EdgeTreatment: Codable, Equatable {
@@ -47,7 +50,7 @@ extension Feature {
                 let origin = p + normalize(a+b)*(radius/sin(half))
                 let u = first-origin, v = last-origin
                 let sweep = atan2(u.x*v.y-u.y*v.x,dot(u,v))
-                let n = max(2,Int(ceil(abs(sweep)*24/Float.pi)))
+                let n = max(2,Int(ceil(abs(sweep)*24/Float.pi-0.001)))
                 for j in 1..<n {
                     let t = sweep*Float(j)/Float(n)
                     output.append(origin+P(cos(t)*u.x-sin(t)*u.y,sin(t)*u.x+cos(t)*u.y))
@@ -75,8 +78,27 @@ extension Feature {
     }
 
     func finishedRings() -> [(path:[P],z:Float)]? {
-        guard let treatment, canFinish, !treatment.empty,
-              let path = trimmed(outline,by:treatment.corners) else { return nil }
+        guard let treatment, canFinish, !treatment.empty else { return nil }
+        if treatment.corners.values.contains(where:{ $0.endSize != nil }) {
+            // Variable radius: blend each corner's radius along the depth.
+            guard treatment.start == nil, treatment.end == nil, endCondition != .through else { return nil }
+            let lo = min(startZ,endZ), hi = max(startZ,endZ)
+            let flip = depth < 0
+            var rings = [(path:[P],z:Float)]()
+            for k in 0...12 {
+                let t = Float(k)/12
+                let u = flip ? 1-t : t
+                let corners = treatment.corners.mapValues { f -> Finish in
+                    var g = f; g.size = f.size+((f.endSize ?? f.size)-f.size)*u; g.endSize = nil; return g
+                }
+                guard let path = trimmed(outline,by:corners) else { return nil }
+                if let first = rings.first, first.path.count != path.count { return nil }
+                if sketch != nil && Sketch(path).triangles == nil { return nil }
+                rings.append((path,lo+(hi-lo)*t))
+            }
+            return rings
+        }
+        guard let path = trimmed(outline,by:treatment.corners) else { return nil }
         let start = depth > 0 ? treatment.start : treatment.end
         let end = depth > 0 ? treatment.end : treatment.start
         let lo = min(startZ,endZ), hi = max(startZ,endZ)
@@ -115,7 +137,8 @@ extension Feature {
     func finishedSolid(_ id:Int, world:(V)->V) -> [Face] {
         guard let rings = (hole != nil || draft != nil) ? steppedRings() : finishedRings() else { return [] }
         var result = [Face]()
-        let clockwise = (sketch?.signedArea ?? 1) < 0
+        // A rib's wall loop has its own winding (its sketch is only the carrier).
+        let clockwise = rib != nil ? Sketch(rings[0].path).signedArea < 0 : (sketch?.signedArea ?? 1) < 0
         var previous = [V]()
         for (index,station) in rings.enumerated() {
             let ring = station.path.map { world(V($0.x,$0.y,station.z)) }
@@ -149,6 +172,11 @@ struct Shell:Codable {
     }
     var thickness:Float
     var opening:Opening = .end
+    /// Multi-thickness: wall thickness per outline side (index in CCW
+    /// order from the outline's first point), and the closed bottom's.
+    var sides:[Int:Float]? = nil
+    var floor:Float? = nil
+    func side(_ i:Int) -> Float { sides?[i] ?? thickness }
 }
 
 extension Feature {
@@ -163,12 +191,28 @@ extension Feature {
         guard let shell, canShell, (0.01...5000).contains(shell.thickness),
               var path = trimmed(outline,by:treatment?.corners ?? [:]), path.count >= 3 else { return nil }
         let t = shell.thickness
-        let bottom = shell.opening.atStart ? 0 : t
+        guard (shell.sides ?? [:]).values.allSatisfy({ (0.01...5000).contains($0) }), shell.floor.map({ (0.01...5000).contains($0) }) ?? true else { return nil }
+        let bottom = shell.opening.atStart ? 0 : shell.floor ?? t
         let top = shell.opening.atEnd ? 0 : t
         guard abs(depth)-bottom-top >= 0.01 else { return nil }
         if Sketch(path).signedArea < 0 { path.reverse() }
         let inward = insetVectors(path)
-        let inner = path.indices.map { path[$0]+inward[$0]*t }
+        var inner = path.indices.map { path[$0]+inward[$0]*t }
+        if shell.sides?.isEmpty == false {
+            // Each inner corner is where the two neighbouring sides' offset lines meet.
+            let n = path.count
+            func line(_ i:Int) -> (P,P) {
+                let d = normalize(path[(i+1)%n]-path[i])
+                return (path[i]+P(-d.y,d.x)*shell.side(i),d)
+            }
+            inner = path.indices.map { i in
+                let (p1,d1) = line((i+n-1)%n), (p2,d2) = line(i)
+                let den = d1.x*d2.y-d1.y*d2.x
+                guard abs(den) > 1e-6 else { return p2 }
+                let s = ((p2.x-p1.x)*d2.y-(p2.y-p1.y)*d2.x)/den
+                return p1+d1*s
+            }
+        }
         for i in path.indices {
             let j = (i+1)%path.count
             guard dot(inner[j]-inner[i],normalize(path[j]-path[i])) > tolerance else { return nil }
@@ -188,13 +232,13 @@ extension Feature {
 
     func shellSolid(_ id:Int,world:(V)->V) -> [Face] {
         guard let shell, let (outer,inner) = shellLoops() else { return [] }
-        let t = shell.thickness
+        let t = shell.thickness, floor = shell.floor ?? t
         let bottomOpen = depth > 0 ? shell.opening.atStart : shell.opening.atEnd
         let topOpen = depth > 0 ? shell.opening.atEnd : shell.opening.atStart
         let lo = min(startZ,endZ), hi = max(startZ,endZ)
         func ring(_ points:[P],_ z:Float) -> [V] { points.map { world(V($0.x,$0.y,z)) } }
         let a = ring(outer,lo), b = ring(outer,hi)
-        let c = ring(inner,bottomOpen ? lo : lo+t), d = ring(inner,topOpen ? hi : hi-t)
+        let c = ring(inner,bottomOpen ? lo : lo+(depth > 0 ? floor : t)), d = ring(inner,topOpen ? hi : hi-(depth > 0 ? t : floor))
         var faces = [Face]()
         func emit(_ points:[V]) { if let face = Face(points,id) { faces.append(face) } }
         func cap(_ path:[P],_ points:[V],down:Bool) {
@@ -252,6 +296,61 @@ struct HoleSpec:Codable {
     var angle:Float = 90
     var thread:MetricThread?
     var threadDepth:Float?
+    /// SolidWorks Advanced Hole: stacked elements. `diameter` is at the
+    /// face side, `endDiameter` (cones/countersinks) at the inner side.
+    struct Element:Codable,Equatable {
+        var diameter:Float
+        var length:Float
+        var endDiameter:Float? = nil
+        var valid:Bool { (0.01...5000).contains(diameter) && (0.01...5000).contains(length) && (endDiameter.map { (0.01...5000).contains($0) } ?? true) }
+        static func counterbore(_ d:Float,_ l:Float) -> Element { Element(diameter:d,length:l) }
+        static func countersink(_ d:Float,angle:Float,to bore:Float) -> Element {
+            Element(diameter:d,length:max(0.01,(d-bore)/(2*tan(angle*Float.pi/360))),endDiameter:bore)
+        }
+    }
+    /// Near side elements, from the start face inward.
+    var near:[Element]? = nil
+    /// Far side elements, from the far face inward.
+    var far:[Element]? = nil
+    /// Set on through holes when resolved: how far past the far face the bore runs.
+    var farOvershoot:Float? = nil
+    /// Typed elements: "11x5" counterbore Ø11 deep 5, "12v90" countersink
+    /// Ø12 at 90° down to the previous diameter (`bore` at first), "9-7x4"
+    /// taper Ø9 to Ø7 over 4; separated by commas. Empty text → [].
+    static func parseElements(_ text:String,bore:Float) -> [Element]? {
+        var out = [Element]()
+        var inner = bore
+        let parts = text.split(separator:",").map { $0.trimmingCharacters(in:.whitespaces).lowercased() }.filter { !$0.isEmpty }
+        // Elements are listed face-first; a countersink narrows to the next
+        // element (or the bore), so read from the inside out.
+        for part in parts.reversed() {
+            let e:Element
+            if let v = part.firstIndex(of:"v") {
+                guard let d = Float(part[..<v]), let a = Float(part[part.index(after:v)...]), (1...179).contains(a), d > inner+0.01 else { return nil }
+                e = .countersink(d,angle:a,to:inner)
+            } else if let x = part.firstIndex(of:"x") {
+                let head = part[..<x], l = Float(part[part.index(after:x)...])
+                let ds = head.split(separator:"-").compactMap { Float($0) }
+                guard let l, (1...2).contains(ds.count), ds.count == head.split(separator:"-").count else { return nil }
+                e = Element(diameter:ds[0],length:l,endDiameter:ds.count == 2 ? ds[1] : nil)
+            } else { return nil }
+            guard e.valid else { return nil }
+            out.insert(e,at:0)
+            inner = e.diameter
+        }
+        return out
+    }
+    static func describe(_ elements:[Element]?) -> String {
+        (elements ?? []).map { e in
+            if let end = e.endDiameter {
+                let a = 2*atan((e.diameter-end)/(2*e.length))*180/Float.pi
+                return abs(a-a.rounded()) < 0.01 ? String(format:"%gv%g",e.diameter,a.rounded()) : String(format:"%g-%gx%g",e.diameter,end,e.length)
+            }
+            return String(format:"%gx%g",e.diameter,e.length)
+        }.joined(separator:", ")
+    }
+    var isAdvanced:Bool { !(near ?? []).isEmpty || !(far ?? []).isEmpty }
+    var stackLength:Float { ((near ?? [])+(far ?? [])).reduce(0) { $0+$1.length } }
 
     func shoulder(_ bore:Float) -> Float {
         switch kind {
@@ -263,6 +362,32 @@ struct HoleSpec:Codable {
 }
 
 extension Feature {
+    /// SolidWorks-style hole callout (without the count), e.g.
+    /// "Ø6.6 THRU ⌴ Ø11 ↧ 6.4", "Ø6.6 ↧ 10 ⌵ Ø12 × 90°", "M6x1 ↧ 10 (Ø5 ↧ 12)".
+    func holeCallout(through:Bool) -> String {
+        let n = DocumentUnits.note
+        let drill = "Ø"+n(width)+(through ? " THRU" : " ↧ "+n(abs(depth)))
+        guard let h = hole else { return drill }
+        if h.isAdvanced {
+            func part(_ e:HoleSpec.Element) -> String {
+                e.endDiameter.map { "⌵ Ø"+n(e.diameter)+" → Ø"+n($0)+" ↧ "+n(e.length) } ?? "⌴ Ø"+n(e.diameter)+" ↧ "+n(e.length)
+            }
+            var text = (h.near ?? []).map(part)+[drill]
+            if let far = h.far, !far.isEmpty { text.append("FAR SIDE "+far.map(part).joined(separator:" ")) }
+            return text.joined(separator:" ")
+        }
+        var text = drill
+        switch h.kind {
+        case .simple: break
+        case .counterbore: text += " ⌴ Ø"+n(h.diameter)+" ↧ "+n(h.recess)
+        case .countersink: text += " ⌵ Ø"+n(h.diameter)+String(format:" × %g°",h.angle)
+        }
+        if let thread = h.thread {
+            let tap = h.threadDepth ?? (through ? nil : abs(depth))
+            return thread.rawValue+(tap.map { " ↧ "+n($0) } ?? " THRU")+" ("+text+")"
+        }
+        return text
+    }
     var canDraft:Bool {
         boolean == nil && !advanced && hole == nil && revolution == nil && treatment == nil &&
         shell == nil && endCondition != .through
@@ -279,6 +404,11 @@ extension Feature {
             guard hole.thread != nil, (0.01...5000).contains(tap),
                   endCondition == .through || tap <= abs(depth)+0.001 else { return false }
         }
+        if hole.isAdvanced {
+            guard hole.kind == .simple, hole.thread == nil, ((hole.near ?? [])+(hole.far ?? [])).allSatisfy(\.valid),
+                  (hole.near ?? []).count+(hole.far ?? []).count <= 8 else { return false }
+            return endCondition == .through || abs(depth) > hole.stackLength+0.01
+        }
         if hole.kind == .simple { return true }
         let shoulder = hole.shoulder(width)
         return hole.diameter > width+0.01 && (0.01...5000).contains(shoulder) &&
@@ -289,6 +419,16 @@ extension Feature {
     // by the perpendicular distance from each edge, including signed cuts.
     func draftEnd() -> [P]? {
         guard canDraft,let draft,abs(draft) < 89 else { return nil }
+        if let t = rib {
+            guard ribReach == nil else { return nil }
+            // Rib draft (SolidWorks): the set thickness is at the sketch
+            // plane; the wall widens toward the part.
+            guard abs(draft) <= 45 else { return nil }
+            let end = t+2*tan(draft*Float.pi/180)*abs(depth)
+            guard end >= 0.05, let loop = ribLoop(thickness:end), loop.count == outline.count else { return nil }
+            let a = angle * .pi/180
+            return loop.map { center+P(cos(a)*$0.x-sin(a)*$0.y,sin(a)*$0.x+cos(a)*$0.y) }
+        }
         let path = outline
         let offset = tan(draft*Float.pi/180)*abs(depth)
         let directions = insetVectors(path)
@@ -308,6 +448,30 @@ extension Feature {
             let sign:Float = depth < 0 ? -1 : 1
             let run = hole.shoulder(width)
             let path = outline
+            if hole.isAdvanced {
+                func ring(_ d:Float) -> [P] { abs(d-width) < 1e-6 ? path : path.map { center+($0-center)*(d/width) } }
+                var stack:[(d:Float,z:Float)] = []
+                func add(_ d:Float,_ z:Float) {
+                    if let last = stack.last, abs(last.d-d) < 1e-6 && abs(last.z-z) < 1e-6 { return }
+                    stack.append((d,z))
+                }
+                var z = startZ
+                for e in hole.near ?? [] {
+                    add(e.diameter,z); z += sign*e.length; add(e.endDiameter ?? e.diameter,z)
+                }
+                add(width,z)
+                let over = hole.farOvershoot ?? 0
+                let farFace = endZ-sign*over
+                var zf = farFace-sign*(hole.far ?? []).reduce(0) { $0+$1.length }
+                add(width,zf)
+                for e in (hole.far ?? []).reversed() {
+                    add(e.endDiameter ?? e.diameter,zf); zf += sign*e.length; add(e.diameter,zf)
+                }
+                if over > 0 { add(stack.last!.d,endZ) }
+                rows = stack.map { (ring($0.d),$0.z) }
+                if depth < 0 { rows.reverse() }
+                return rows
+            }
             let opening = hole.kind == .simple ? path : path.map { center+($0-center)*(hole.diameter/width) }
             rows.append((opening,startZ))
             if hole.kind == .counterbore { rows.append((opening,startZ+sign*run)) }
@@ -318,5 +482,46 @@ extension Feature {
         } else { return nil }
         if depth < 0 { rows.reverse() }
         return rows
+    }
+}
+
+extension Feature {
+    /// Rectangle extrusion with its far end rounded into a half-cylinder
+    /// across the shorter side (SolidWorks full-round fillet between the two
+    /// long side faces; the short end faces stay flat).
+    func fullRoundSolid(_ id:Int,world:(V)->V) -> [Face] {
+        let alongX = width >= height
+        let long = alongX ? width : height, short = alongX ? height : width
+        let r = short/2
+        let lo = min(startZ,endZ), hi = max(startZ,endZ)
+        let up = depth >= 0
+        // Section in (across, z): bottom edge, then the arc over the top.
+        var section = [P(-r,up ? lo : hi),P(r,up ? lo : hi)]
+        let base = up ? hi-r : lo+r
+        for k in 0...16 {
+            let a = Float.pi*Float(k)/16
+            section.append(P(r*cos(a),base+(up ? 1 : -1)*r*sin(a)))
+        }
+        if Sketch(section).signedArea < 0 { section.reverse() }
+        let t = angle * .pi/180
+        func point(_ along:Float,_ s:P) -> V {
+            let local = alongX ? P(along,s.x) : P(-s.x,along)
+            let q = center+P(cos(t)*local.x-sin(t)*local.y,sin(t)*local.x+cos(t)*local.y)
+            return world(V(q.x,q.y,s.y))
+        }
+        // Orientation: the across axis × z must agree with +along.
+        let flip = alongX ? false : true
+        var faces = [Face]()
+        func emit(_ pts:[V]) { if let f = Face(flip ? pts.reversed() : pts,id) { faces.append(f) } }
+        let a0 = -long/2, a1 = long/2
+        for tri in Sketch(section).triangles ?? [] {
+            emit(tri.reversed().map { point(a1,section[$0]) }.reversed().map { $0 })
+            emit(tri.map { point(a0,section[$0]) }.reversed())
+        }
+        for i in section.indices {
+            let j = (i+1)%section.count
+            emit([point(a0,section[i]),point(a0,section[j]),point(a1,section[j]),point(a1,section[i])])
+        }
+        return faces
     }
 }

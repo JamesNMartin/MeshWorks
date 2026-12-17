@@ -188,8 +188,9 @@ import UIKit
         case 3:
             stats.text = report.inertia.map { "Moments at center of mass · g·mm²\n"+xyz($0) } ?? "Set a material for every selected body"
         default:
-            let mass = report.mass.map { String(format:"Mass %.3f g",$0) } ?? "Set material for mass"
-            stats.text = mass+density+String(format:"\nVolume %.2f mm³    Area %.2f mm²",report.volume,report.area)
+            let u = DocumentUnits.current
+            let mass = report.mass.map { "Mass "+u.mass(Double($0)) } ?? "Set material for mass"
+            stats.text = mass+density+"\nVolume "+u.volume(Double(report.volume))+"    Area "+u.area(Double(report.area))
         }
     }
     private func export() {

@@ -3,7 +3,7 @@ import UniformTypeIdentifiers
 
 extension Editor {
     func chooseDXF() {
-        let picker = UIDocumentPickerViewController(forOpeningContentTypes:[UTType(filenameExtension:"dxf") ?? .data],asCopy:true)
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes:["dxf","igs","iges"].compactMap { UTType(filenameExtension:$0) },asCopy:true)
         picker.delegate = self
         present(picker,animated:true)
     }
@@ -25,7 +25,7 @@ extension Editor {
     func shareProfile(_ feature:Feature) {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("Sketch.dxf")
         do {
-            try feature.profileDXF().write(to:url,options:.atomic)
+            try feature.profileDXF(units:.document).write(to:url,options:.atomic)
             let sheet = UIActivityViewController(activityItems:[url],applicationActivities:nil)
             sheet.popoverPresentationController?.sourceView = actions
             present(sheet,animated:true)
@@ -151,7 +151,11 @@ final class DXFEditor:UIViewController {
                 defer { if access { url.stopAccessingSecurityScopedResource() } }
                 let size = try url.resourceValues(forKeys:[.fileSizeKey]).fileSize
                 guard let size,size<=DXFDrawing.maxBytes else { throw DXFError.limit }
-                return try DXFDrawing(data:Data(contentsOf:url,options:.mappedIfSafe))
+                let data = try Data(contentsOf:url,options:.mappedIfSafe)
+                if ["igs","iges"].contains(url.pathExtension.lowercased()) {
+                    return try DXFDrawing(data:Data(IGES.profileDXF(data).dxf.utf8))
+                }
+                return try DXFDrawing(data:data)
             }
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
@@ -164,7 +168,8 @@ final class DXFEditor:UIViewController {
     }
     private func open(_ drawing:DXFDrawing) {
         file = drawing
-        unit = drawing.units ?? .mm
+        // A file without $INSUNITS is read in the document's unit, like SolidWorks.
+        unit = drawing.units ?? .document
         convert()
     }
     private func convert() {
@@ -225,8 +230,9 @@ final class DXFEditor:UIViewController {
         proceed.alpha = proceed.isEnabled ? 1 : 0.35
         view.setNeedsLayout()
         if solid {
-            depth.setTitle(String(format:"%.3g mm",height),for:.normal)
-            status.text = String(format:"New body · %d contours\n%.2f mm³ · Tap depth to edit",selected.count,canvas.volume)
+            let u = DocumentUnits.current
+            depth.setTitle(u.length(Double(height)),for:.normal)
+            status.text = "New body · \(selected.count) contours\n"+u.volume(Double(canvas.volume))+" · Tap depth to edit"
             return
         }
         all.setTitle(selected.count == visible.count ? "Clear" : "Select all",for:.normal)
@@ -295,7 +301,8 @@ final class DXFEditor:UIViewController {
         } else if selected.count == 1,let i = selected.first {
             let path = contours.profiles[i].path
             let size = path.reduce(path[0],simd_max)-path.reduce(path[0],simd_min)
-            status.text = report+String(format:"\n%.3f × %.3f mm · ",size.x,size.y)+hint
+            let u = DocumentUnits.current
+            status.text = report+"\n"+u.length(Double(size.x),symbol:false)+" × "+u.length(Double(size.y))+" · "+hint
         }
     }
     private func advance() {
@@ -308,13 +315,14 @@ final class DXFEditor:UIViewController {
         } else { build(height) }
     }
     private func editDepth() {
-        let prompt = UIAlertController(title:"Depth (mm)",message:nil,preferredStyle:.alert)
-        prompt.addTextField { field in field.text = String(self.height); field.keyboardType = .numbersAndPunctuation }
+        let units = DocumentUnits.current
+        let prompt = UIAlertController(title:"Depth (\(units.length.symbol))",message:nil,preferredStyle:.alert)
+        prompt.addTextField { field in field.text = String(format:"%g",units.toDisplay(mm:Double(self.height))); field.keyboardType = .numbersAndPunctuation }
         prompt.addAction(UIAlertAction(title:"Cancel",style:.cancel))
         prompt.addAction(UIAlertAction(title:"Preview",style:.default) { [weak self,weak prompt] _ in
             guard let self,let text = prompt?.textFields?.first?.text else { return }
-            guard let value = Float(text.replacingOccurrences(of:",",with:".")),(0.01...5000).contains(abs(value)) else {
-                status.text = "Enter a depth between 0.01 and 5000 mm in either direction."
+            guard let value = units.parseLength(text).map({ Float($0) }),(0.01...5000).contains(abs(value)) else {
+                status.text = "Enter a depth between "+units.length(0.01)+" and "+units.length(5000)+" in either direction."
                 return
             }
             build(value)

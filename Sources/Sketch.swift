@@ -51,13 +51,126 @@ struct Sketch: Codable, Equatable {
     func segment(_ i:Int) -> [P]? {
         guard points.indices.contains(i),edges.indices.contains(i) else { return nil }
         let a = points[i], b = points[(i+1)%points.count]
+        if let spline = edges[i].spline { return Sketch.splineSamples([a]+spline+[b]) }
         guard let arc = edges[i].arc else { return [a,b] }
         return arc.samples(from:a,to:b)
     }
 
+    /// Centripetal-free uniform Catmull-Rom through the given points,
+    /// with reflected end tangents; 10 samples per span, ends exact.
+    static func splineSamples(_ q:[P]) -> [P] {
+        guard q.count >= 3 else { return q }
+        var out = [q[0]]
+        let n = q.count
+        for k in 0..<(n-1) {
+            let p0 = k == 0 ? 2*q[0]-q[1] : q[k-1]
+            let p1 = q[k], p2 = q[k+1]
+            let p3 = k+2 < n ? q[k+2] : 2*q[n-1]-q[n-2]
+            for j in 1...10 {
+                let t = Float(j)/10, t2 = t*t, t3 = t2*t
+                let a = 2*p1
+                let b = p2-p0
+                let c = 2*p0-5*p1+4*p2-p3
+                let d = -p0+3*p1-3*p2+p3
+                out.append(j == 10 ? p2 : 0.5*(a+b*t+c*t2+d*t3))
+            }
+        }
+        return out
+    }
+    /// Partial ellipse (half): the straight edge becomes one axis of an
+    /// ellipse and the curve bulges `depth` (the other semi-axis, positive
+    /// outward) — a spline through 19 points on the true ellipse.
+    func halfEllipse(_ i:Int,depth:Float) -> Sketch? { partialEllipse(i,depth:depth,sweep:180) }
+    /// Partial ellipse with its axes along and across the edge, symmetric
+    /// about the edge's middle: `sweep` is the ellipse's parametric angle
+    /// covered (20…320°, 180 = half), `depth` how far it bulges from the
+    /// edge. Radii: along = half-chord / sin(sweep/2), across = depth /
+    /// (1 − cos(sweep/2)).
+    func partialEllipse(_ i:Int,depth:Float,sweep degrees:Float) -> Sketch? {
+        guard edges.indices.contains(i), points.count == edges.count, edges[i].arc == nil, edges[i].spline == nil,
+              depth.isFinite, abs(depth) >= 0.01, (20...320).contains(degrees) else { return nil }
+        let a = points[i], b = points[(i+1)%points.count], d = b-a
+        guard length(d) > 0.01 else { return nil }
+        let phi = degrees*Float.pi/180
+        let u = normalize(d), half = length(d)/2
+        let outward = P(u.y,-u.x)*(signedArea >= 0 ? 1 : -1)
+        let along = half/sin(phi/2), across = depth/(1-cos(phi/2))
+        // Ellipse centre sits behind the chord by across·cos(φ/2).
+        let c = (a+b)/2-outward*(across*cos(phi/2))
+        let start = Float.pi/2+phi/2
+        var next = self
+        next.edges[i] = Relation(fixed:edges[i].fixed)
+        next.edges[i].spline = (1..<20).map { k in
+            let t = start-phi*Float(k)/20
+            return c+u*(along*cos(t))+outward*(across*sin(t))
+        }
+        for j in edges.indices where next.edges[j].equalTo == i || next.edges[j].alignment?.index == i {
+            next.edges[j].equalTo = nil; next.edges[j].alignment = nil
+        }
+        return next.valid ? next : nil
+    }
+    /// Turn a straight edge into a spline with one through-point, bulged
+    /// sideways by `bulge` × the edge length (positive = outward).
+    func splined(_ i:Int,bulge:Float = 0.15) -> Sketch? {
+        guard edges.indices.contains(i), points.count == edges.count, edges[i].arc == nil, edges[i].spline == nil else { return nil }
+        let a = points[i], b = points[(i+1)%points.count], d = b-a
+        var next = self
+        next.edges[i] = Relation(fixed:edges[i].fixed)
+        let outward = P(d.y,-d.x)*(signedArea >= 0 ? 1 : -1)
+        next.edges[i].spline = [(a+b)/2+outward*bulge]
+        for j in edges.indices where next.edges[j].equalTo == i || next.edges[j].alignment?.index == i {
+            next.edges[j].equalTo = nil; next.edges[j].alignment = nil
+        }
+        return next.valid ? next : nil
+    }
+    /// Offset for outlines made of lines and splines (positive = outward):
+    /// corners move along the miter of the neighbouring tangents, spline
+    /// through-points along the curve normal. Arcs aren't supported here.
+    func offsetSplineLoop(_ amount:Float) -> Sketch? {
+        guard !edges.contains(where:{ $0.arc != nil }), let samples = sampled, samples.count >= 3 else { return nil }
+        let n = points.count
+        let sign: Float = signedArea >= 0 ? 1 : -1
+        func outward(_ d:P) -> P { P(d.y,-d.x)*sign/max(length(d),1e-9) }
+        var segs = [[P]]()
+        for i in 0..<n { guard let s = segment(i), s.count >= 2 else { return nil }; segs.append(s) }
+        var next = self
+        for i in 0..<n {
+            let prev = segs[(i+n-1)%n]
+            let inDir = prev[prev.count-1]-prev[prev.count-2], outDir = segs[i][1]-segs[i][0]
+            let n1 = outward(inDir), n2 = outward(outDir)
+            let bisector = n1+n2
+            guard length(bisector) > 1e-4 else { return nil }
+            let m = normalize(bisector)
+            let cosHalf = dot(m,n1)
+            guard cosHalf > 0.2 else { return nil }
+            next.points[i] = points[i]+m*(amount/cosHalf)
+            next.edges[i].distance = nil
+            next.edges[i].fixed = nil
+            next.edges[i].equalTo = nil
+            if let spline = edges[i].spline {
+                let seg = segs[i]
+                next.edges[i].spline = spline.indices.map { k in
+                    let j = (k+1)*10
+                    return spline[k]+outward(seg[j+1]-seg[j-1])*amount
+                }
+            }
+        }
+        guard next.valid, (next.signedArea >= 0) == (sign > 0) else { return nil }
+        return next
+    }
+    /// Add a through-point on a spline edge at the middle of its longest span.
+    func addingSplinePoint(_ i:Int) -> Sketch? {
+        guard edges.indices.contains(i), let spline = edges[i].spline, spline.count < 20 else { return nil }
+        let q = [points[i]]+spline+[points[(i+1)%points.count]]
+        let k = (0..<(q.count-1)).max { length(q[$0+1]-q[$0]) < length(q[$1+1]-q[$1]) }!
+        let samples = Sketch.splineSamples(q)
+        var next = self
+        next.edges[i].spline!.insert(samples[k*10+5],at:k)
+        return next.valid ? next : nil
+    }
     var sampled:[P]? {
         guard points.count == edges.count else { return nil }
-        if !edges.contains(where:{ $0.arc != nil }) { return points }
+        if !edges.contains(where:{ $0.arc != nil || $0.spline != nil }) { return points }
         var loop = [P]()
         for i in points.indices {
             guard let samples = segment(i) else { return nil }
@@ -102,10 +215,24 @@ struct Sketch: Codable, Equatable {
         var angle:Float?
         var equalTo:Int?
         var alignment:Alignment?
+        /// Spline edge: interior through-points between this edge's start
+        /// and end points (Catmull-Rom). A spline edge carries no relations.
+        var spline:[P]?
     }
 
     var points: [P] = []
     var edges: [Relation] = []
+    /// SolidWorks-style centerlines: construction geometry that never
+    /// becomes part of the profile. Used as mirror lines and references.
+    struct Centerline: Codable, Equatable {
+        var a: P
+        var b: P
+        /// Reference only (SolidWorks "For construction" on one line): not
+        /// part of an open sketch's path, still usable as an axis or mirror.
+        var reference: Bool? = nil
+        var length: Float { simd.length(b-a) }
+    }
+    var construction: [Centerline]?
 
     init(_ points: [P] = []) {
         self.points = points
@@ -177,18 +304,29 @@ struct Sketch: Codable, Equatable {
     private var referencesValid:Bool {
         guard edges.count == points.count else { return false }
         for (i,rule) in edges.enumerated() {
+            if let spline = rule.spline {
+                guard (1...20).contains(spline.count), spline.allSatisfy({ $0.x.isFinite && $0.y.isFinite && abs($0).max() <= 5000 }),
+                      rule.arc == nil, rule.axis == .free, rule.distance == nil, rule.angle == nil, rule.equalTo == nil, rule.alignment == nil else { return false }
+            }
             if let angle = rule.angle, !angle.isFinite || abs(angle)>360 || rule.arc != nil { return false }
             if rule.angle != nil && rule.alignment != nil { return false }
             if (rule.angle != nil || rule.alignment != nil) && rule.axis != .free { return false }
             if rule.distance != nil && rule.equalTo != nil { return false }
             for j in [rule.equalTo,rule.alignment?.index].compactMap({$0}) {
-                guard edges.indices.contains(j),i != j,rule.arc == nil,edges[j].arc == nil else { return false }
+                guard edges.indices.contains(j),i != j,rule.arc == nil,edges[j].arc == nil,edges[j].spline == nil else { return false }
             }
         }
         return true
     }
 
+    /// A sketch holding only centerlines (a rib or axis path, no profile).
+    var isOpen: Bool { points.isEmpty && !(construction ?? []).isEmpty }
     var valid: Bool {
+        if isOpen {
+            return construction!.count <= 100 && construction!.allSatisfy { c in
+                c.length > 0.001 && [c.a,c.b].allSatisfy { $0.x.isFinite && $0.y.isFinite && abs($0).max() <= 5000 }
+            }
+        }
         guard referencesValid, triangles != nil else { return false }
         for i in points.indices {
             let d = vector(i)
@@ -527,17 +665,46 @@ extension Sketch {
             if edges[i].fixed != nil && length(position-points[i]) > 0.0001 { return nil }
             next.points[i] = position
             if let radius = edges[i].arc?.radius { next.edges[i].arc?.radius = radius*factor }
+            if let spline = edges[i].spline { next.edges[i].spline = spline.map { center+($0-center)*factor } }
             if let distance = edges[i].distance { next.edges[i].distance = distance*factor }
         }
         return next.valid ? next : nil
     }
 
+    /// Mirror the profile across a centerline. Fixed points and angle
+    /// dimensions are reflected; horizontal/vertical relations survive only
+    /// when the centerline is itself horizontal or vertical.
+    func reflected(across line:Centerline) -> Sketch? {
+        guard valid, line.length > 0.001 else { return nil }
+        let d = normalize(line.b-line.a)
+        func mirror(_ p:P) -> P {
+            let v = p-line.a
+            return line.a + 2*dot(v,d)*d - v
+        }
+        let lineAngle = atan2(d.y,d.x)*180 / .pi
+        let aligned = abs(d.x) < 1e-5 || abs(d.y) < 1e-5
+        var next = self
+        for i in edges.indices {
+            next.points[i] = mirror(points[i])
+            if let fixed = edges[i].fixed { next.edges[i].fixed = mirror(fixed) }
+            if let spline = edges[i].spline { next.edges[i].spline = spline.map(mirror) }
+            if let arc = edges[i].arc { next.edges[i].arc?.clockwise = !arc.clockwise }
+            if let angle = edges[i].angle {
+                var r = (2*lineAngle-angle).truncatingRemainder(dividingBy:360)
+                if r < 0 { r += 360 }
+                next.edges[i].angle = r
+            }
+            if !aligned { next.edges[i].axis = .free }
+        }
+        return next.valid ? next : nil
+    }
     func reflected(acrossX:Bool) -> Sketch? {
         guard valid else { return nil }
         var next = self
         for i in edges.indices {
             let p = points[i]
             next.points[i] = acrossX ? P(p.x,-p.y) : P(-p.x,p.y)
+            if let spline = edges[i].spline { next.edges[i].spline = spline.map { acrossX ? P($0.x,-$0.y) : P(-$0.x,$0.y) } }
             if let arc = edges[i].arc { next.edges[i].arc?.clockwise = !arc.clockwise }
             if let angle = edges[i].angle {
                 let reflected = acrossX ? -angle : 180-angle
@@ -590,6 +757,7 @@ extension Sketch {
     func offsetLoop(_ amount:Float) -> Sketch? {
         guard valid,amount.isFinite,abs(amount)<=5000 else { return nil }
         if amount == 0 { return self }
+        if edges.contains(where:{ $0.spline != nil }) { return offsetSplineLoop(amount) }
         let ccw = signedArea>0
         var next = self
         var curves = [SupportCurve]()
@@ -627,5 +795,172 @@ extension Sketch {
         }
         guard next.valid,(next.signedArea>0) == ccw else { return nil }
         return next
+    }
+}
+
+// MARK: Display/Delete Relations
+extension Sketch {
+    enum RelationKind: String, CaseIterable {
+        case horizontal = "Horizontal", vertical = "Vertical", length = "Length", radius = "Radius"
+        case fixed = "Fixed", angle = "Angle", equal = "Equal", parallel = "Parallel"
+        case perpendicular = "Perpendicular", tangent = "Tangent"
+    }
+    struct RelationItem: Equatable {
+        var edge: Int
+        var kind: RelationKind
+        var text: String
+    }
+    /// Every relation in the sketch, in edge order, as SolidWorks lists them.
+    var relationList: [RelationItem] {
+        var result = [RelationItem]()
+        for (i, r) in edges.enumerated() {
+            let name = (r.arc == nil ? "Line" : "Arc") + "\(i+1)"
+            switch r.axis {
+            case .horizontal: result.append(.init(edge: i, kind: .horizontal, text: name))
+            case .vertical: result.append(.init(edge: i, kind: .vertical, text: name))
+            case .free: break
+            }
+            if let d = r.distance {
+                result.append(.init(edge: i, kind: r.arc == nil ? .length : .radius, text: name + String(format: " = %.3f mm", d)))
+            }
+            if r.fixed != nil { result.append(.init(edge: i, kind: .fixed, text: "Point\(i+1)")) }
+            if let a = r.angle { result.append(.init(edge: i, kind: .angle, text: name + String(format: " = %.2f°", a))) }
+            if let j = r.equalTo { result.append(.init(edge: i, kind: .equal, text: "\(name), Line\(j+1)")) }
+            if let link = r.alignment {
+                result.append(.init(edge: i, kind: link.perpendicular ? .perpendicular : .parallel, text: "\(name), Line\(link.index+1)"))
+            }
+            if r.arc?.tangent == true { result.append(.init(edge: i, kind: .tangent, text: name)) }
+        }
+        return result
+    }
+    /// Remove one relation. Geometry stays where it is; it is simply no longer held.
+    func removing(_ item: RelationItem) -> Sketch {
+        guard edges.indices.contains(item.edge) else { return self }
+        var next = self
+        switch item.kind {
+        case .horizontal, .vertical: next.edges[item.edge].axis = .free
+        case .length, .radius: next.edges[item.edge].distance = nil
+        case .fixed: next.edges[item.edge].fixed = nil
+        case .angle: next.edges[item.edge].angle = nil
+        case .equal: next.edges[item.edge].equalTo = nil
+        case .parallel, .perpendicular: next.edges[item.edge].alignment = nil
+        case .tangent: next.edges[item.edge].arc?.tangent = nil
+        }
+        return next
+    }
+    /// Remove every relation (SolidWorks "Delete All").
+    func removingAllRelations() -> Sketch {
+        relationList.reversed().reduce(self) { $0.removing($1) }
+    }
+}
+
+// MARK: Freehand (Shapr3D-style Pencil strokes)
+extension Sketch {
+    /// Points every `step` along a polyline (ends kept).
+    static func resampled(_ stroke:[P],step:Float) -> [P] {
+        guard stroke.count >= 2, step > 0 else { return stroke }
+        var out = [stroke[0]], carry:Float = 0
+        for i in 1..<stroke.count {
+            let a = stroke[i-1], b = stroke[i], d = length(b-a)
+            guard d > 0 else { continue }
+            var t = step-carry
+            while t <= d { out.append(a+(b-a)*(t/d)); t += step }
+            carry = d-(t-step)
+        }
+        if let last = stroke.last, length(last-out.last!) > step*0.25 { out.append(last) }
+        return out
+    }
+    /// A closed freehand stroke as a sketch profile: sharp turns become
+    /// corners, nearly straight runs become lines and the rest become
+    /// splines that stay within `tolerance` of the (smoothed) stroke.
+    /// nil if the stroke doesn't close on itself or crosses itself.
+    /// Shapr3D/SolidWorks corner rectangle: opposite corners → four lines
+    /// held horizontal and vertical, wound counter-clockwise.
+    static func rectangle(_ a:P,_ b:P) -> Sketch? {
+        let lo = simd_min(a,b), hi = simd_max(a,b)
+        guard hi.x-lo.x >= 0.01, hi.y-lo.y >= 0.01, max(abs(lo).max(),abs(hi).max()) <= 5000 else { return nil }
+        var s = Sketch([lo,P(hi.x,lo.y),hi,P(lo.x,hi.y)])
+        for i in 0..<4 { s.edges[i].axis = i%2 == 0 ? .horizontal : .vertical }
+        return s.valid ? s : nil
+    }
+    /// Center rectangle: the center and one corner.
+    static func centerRectangle(_ c:P,_ corner:P) -> Sketch? { rectangle(2*c-corner,corner) }
+    /// Circle: two counter-clockwise half arcs through the left and right
+    /// quadrant points.
+    static func circle(center c:P,radius r:Float) -> Sketch? {
+        guard (0.01...5000).contains(r), abs(c).max()+r <= 5000 else { return nil }
+        var s = Sketch([c-P(r,0),c+P(r,0)])
+        for i in 0..<2 { s.edges[i].arc = Arc(radius:r,clockwise:false) }
+        return s.valid ? s : nil
+    }
+    static func freehand(_ stroke:[P],tolerance:Float = 0.5,cornerDegrees:Float = 55) -> Sketch? {
+        guard stroke.count >= 8 else { return nil }
+        let perimeter = zip(stroke,stroke.dropFirst()).reduce(Float(0)) { $0+length($1.1-$1.0) }
+        guard perimeter > 3, perimeter.isFinite else { return nil }
+        // Must end near where it started (within 15% of its length).
+        guard length(stroke.last!-stroke[0]) < max(perimeter*0.15,tolerance*4) else { return nil }
+        var loop = resampled(stroke,step:perimeter/240)
+        // Drop the overlap past the start, then close.
+        while loop.count > 24, length(loop.last!-loop[0]) < perimeter/240*0.75 { loop.removeLast() }
+        let n = loop.count
+        guard n >= 24 else { return nil }
+        // Light circular smoothing for hand jitter (corners keep the raw point).
+        let raw = loop
+        for _ in 0..<2 {
+            loop = (0..<n).map { i in (loop[(i+n-1)%n]+loop[i]*2+loop[(i+1)%n])/4 }
+        }
+        // Corners: turning over a window of ±w samples beyond the threshold,
+        // keeping the sharpest within each run.
+        let w = 5
+        func turn(_ i:Int) -> Float {
+            let u = loop[i]-loop[(i-w+n)%n], v = loop[(i+w)%n]-loop[i]
+            guard length(u) > 0, length(v) > 0 else { return 0 }
+            let c = max(-1,min(1,dot(normalize(u),normalize(v))))
+            return acos(c)*180 / .pi
+        }
+        let turns = (0..<n).map(turn)
+        var corners:[Int] = []
+        for i in 0..<n where turns[i] > cornerDegrees {
+            let neighbours = (1...w).flatMap { [turns[(i+$0)%n],turns[(i-$0+n)%n]] }
+            if neighbours.allSatisfy({ $0 <= turns[i] }), !corners.contains(where:{ min(abs($0-i),n-abs($0-i)) <= w }) { corners.append(i) }
+        }
+        corners.sort()
+        // At least three anchors: split the longest spans.
+        while corners.count < 3 {
+            if corners.isEmpty { corners = [0]; continue }
+            var best = 0, bestLen = 0
+            for k in corners.indices {
+                let a = corners[k], b = corners[(k+1)%corners.count]
+                let span = (b-a+n)%n == 0 ? n : (b-a+n)%n
+                if span > bestLen { bestLen = span; best = k }
+            }
+            corners.insert((corners[best]+bestLen/2)%n,at:best+1)
+            corners.sort()
+        }
+        let isCorner = Set(corners.filter { turns[$0] > cornerDegrees })
+        var sketch = Sketch(corners.map { isCorner.contains($0) ? raw[$0] : loop[$0] })
+        for k in corners.indices {
+            let a = corners[k], b = corners[(k+1)%corners.count]
+            let span = (b-a+n)%n
+            var run = (0...span).map { loop[(a+$0)%n] }
+            run[0] = sketch.points[k]; run[span] = sketch.points[(k+1)%corners.count]
+            let chord = run.last!-run[0]
+            let deviation = run.map { p -> Float in
+                let c = length(chord)
+                return c > 0 ? abs((p-run[0]).x*chord.y-(p-run[0]).y*chord.x)/c : length(p-run[0])
+            }.max() ?? 0
+            if deviation <= tolerance { continue }
+            // Fewest evenly spaced through-points that fit within tolerance.
+            var chosen:[P]? = nil
+            for count in 1...20 {
+                let through = (1...count).map { run[$0*span/(count+1)] }
+                let curve = Sketch.splineSamples([run[0]]+through+[run.last!])
+                let error = run.map { p in curve.map { length($0-p) }.min() ?? 0 }.max() ?? 0
+                chosen = through
+                if error <= tolerance { break }
+            }
+            sketch.edges[k].spline = chosen
+        }
+        return sketch.valid ? sketch : nil
     }
 }

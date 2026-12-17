@@ -26,6 +26,16 @@ struct DXFDrawing {
             case .mil: "mil"
             }
         }
+        /// The open document's length unit (exports are written in it, as in SolidWorks).
+        static var document: Units {
+            switch DocumentUnits.current.length {
+            case .millimeters: .mm
+            case .centimeters: .cm
+            case .meters: .meter
+            case .inches: .inch
+            case .feet: .foot
+            }
+        }
         var scale:Double {
             switch self {
             case .mm: 1
@@ -347,19 +357,23 @@ extension DXFContours {
 extension Feature {
     // Export the driving profile in sketch coordinates. Use classic POLYLINE
     // vertices with signed bulges so arc radii survive a second import.
-    func profileDXF() -> Data {
-        var text = "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1009\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n"
+    func profileDXF(units:DXFDrawing.Units = .mm) -> Data {
+        // Coordinates in `units`, named by $INSUNITS; bulges are unitless.
+        let k = Float(1/units.scale)
+        var text = "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1009\n9\n$INSUNITS\n70\n\(units.rawValue)\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n"
         if sketch == nil && shape == .circle {
-            text += "0\nCIRCLE\n8\nPROFILE\n10\n\(center.x)\n20\n\(center.y)\n30\n0\n40\n\(width/2)\n"
+            text += "0\nCIRCLE\n8\nPROFILE\n10\n\(center.x*k)\n20\n\(center.y*k)\n30\n0\n40\n\(width/2*k)\n"
         } else {
             let path = outline
             var vertices = path.map { ($0,0.0) }
             if let sketch {
                 let indices = sketch.cornerIndices
-                vertices = sketch.edges.indices.map { i in
+                vertices = sketch.edges.indices.flatMap { i -> [(P,Double)] in
                     let a = sketch.points[i],b = sketch.points[(i+1)%sketch.points.count]
+                    // Splines go out as their sampled polyline.
+                    if sketch.edges[i].spline != nil, let samples = sketch.segment(i) { return samples.dropLast().map { ($0,0) } }
                     let sweep = sketch.edges[i].arc?.geometry(from:a,to:b)?.sweep ?? 0
-                    return (path[indices[i]],tan(sweep/4))
+                    return [(path[indices[i]],Double(tan(sweep/4)))]
                 }
             } else if shape == .slot {
                 if path.count == 50 { vertices = [(path[0],1),(path[24],0),(path[25],1),(path[49],0)] }
@@ -367,7 +381,7 @@ extension Feature {
             }
             text += "0\nPOLYLINE\n8\nPROFILE\n66\n1\n10\n0\n20\n0\n30\n0\n70\n1\n"
             for (p,bulge) in vertices {
-                text += "0\nVERTEX\n8\nPROFILE\n10\n\(p.x)\n20\n\(p.y)\n30\n0\n42\n\(bulge)\n"
+                text += "0\nVERTEX\n8\nPROFILE\n10\n\(p.x*k)\n20\n\(p.y*k)\n30\n0\n42\n\(bulge)\n"
             }
             text += "0\nSEQEND\n8\nPROFILE\n"
         }

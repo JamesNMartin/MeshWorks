@@ -27,11 +27,27 @@ final class AssemblyEditor: UIViewController, UIDocumentPickerDelegate {
             .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
     }
 
+    /// The part's units while this assembly is open; restored on close.
+    private let outerUnits = DocumentUnits.current
     init(_ model:Assembly,url:URL?) {
         self.model = model
         self.url = url
+        if let url { DocumentUnits.current = DocumentUnits.load(for:url) }
         super.init(nibName:nil,bundle:nil)
     }
+    override func viewWillDisappear(_ animated:Bool) {
+        super.viewWillDisappear(animated)
+        if isMovingFromParent || navigationController?.isBeingDismissed == true || isBeingDismissed { DocumentUnits.current = outerUnits }
+    }
+    /// Lengths typed in the document unit ("" = 0 when `empty` is set; a
+    /// unit symbol such as "10 mm" overrides it), in millimetres.
+    private func typedLength(_ text:String?,empty:Float? = nil) -> Float? {
+        let t = (text ?? "").trimmingCharacters(in:.whitespaces)
+        if t.isEmpty { return empty }
+        return DocumentUnits.current.parseLength(t).map { Float($0) }
+    }
+    private var sym: String { DocumentUnits.current.length.symbol }
+    private func shown(_ mm:Float) -> String { String(format:"%g",(DocumentUnits.current.toDisplay(mm:Double(mm))*1000).rounded()/1000) }
     required init?(coder:NSCoder) { fatalError() }
 
     override func viewDidLoad() {
@@ -168,12 +184,12 @@ final class AssemblyEditor: UIViewController, UIDocumentPickerDelegate {
                 status.text = collisions.isEmpty ? "No interference detected" : "\(collisions.count) overlapping pairs"
                 hint.text = "Visible parts only  ·  Approximate volumes above 0.001 mm³"
                 let reports = collisions.map { pair in
-                    action(String(format:"%d + %d   ·   %.3f mm³",pair.first+1,pair.second+1,pair.volume)) { e in
+                    action("\(pair.first+1) + \(pair.second+1)   ·   "+DocumentUnits.current.volume(Double(pair.volume))) { e in
                         let a = e.model.parts[pair.first], b = e.model.parts[pair.second]
                         e.canvas.warningIDs = [pair.first,pair.second]
                         e.canvas.selected = nil
                         e.status.text = "\(a.name) + \(b.name)"
-                        e.hint.text = String(format:"Overlap %.3f mm³",pair.volume)
+                        e.hint.text = "Overlap "+DocumentUnits.current.volume(Double(pair.volume))
                     }
                 }
                 button(bottom,"Pairs","list.bullet",reports)
@@ -206,10 +222,11 @@ final class AssemblyEditor: UIViewController, UIDocumentPickerDelegate {
             ])
         }
         button(tools,"Export","square.and.arrow.up",[
-            action("Drawing · PDF / DXF") { e in e.openDrawing(e.title ?? "Assembly",faces:e.canvas.faces) },
+            action("Drawing · PDF / DXF") { e in e.openDrawing(e.title ?? "Assembly",faces:e.canvas.faces,bom:e.model.bomItems()) },
             action("Assembly file") { $0.export("mwassembly") },
             action("Bill of materials (CSV)") { $0.export("csv") },
-            action("Visible components (STL)") { $0.export("stl") }
+            action("Visible components (STL)") { $0.export("stl") },
+            action("Visible components (3MF)") { $0.export("3mf") }
         ])
         let local = files.map { file in action(file.deletingPathExtension().lastPathComponent) { $0.insert(file) } }
         button(bottom,"Insert","plus.square",local+[action("Browse Files…") { e in
@@ -229,7 +246,8 @@ final class AssemblyEditor: UIViewController, UIDocumentPickerDelegate {
         status.text = "\(i+1)  \(part.name)  ·  " + (part.fixed ? "Fixed" : part.mates.isEmpty ? "Free" : part.mates.map { $0.kind.rawValue }.joined(separator:" + "))
         if let pose = model.poses()?[i] {
             let p = pose.translation
-            hint.text = String(format:"X %.2f   Y %.2f   Z %.2f mm",p.x,p.y,p.z)
+            let u = DocumentUnits.current
+            hint.text = "X "+u.length(Double(p.x),symbol:false)+"   Y "+u.length(Double(p.y),symbol:false)+"   Z "+u.length(Double(p.z))
         }
         if !part.fixed { button(bottom,"Move","move.3d") { $0.move(i) } }
         var options = [
@@ -245,6 +263,101 @@ final class AssemblyEditor: UIViewController, UIDocumentPickerDelegate {
                 ])
             })
         ]
+        if part.parent == nil && !part.fixed {
+            options.append(UIMenu(title:"Motion study: spin 360°",image:UIImage(systemName:"play.circle"),children:Plane.allCases.map { axis in
+                action("About "+(axis == .top ? "Z" : axis == .front ? "Y" : "X")) { $0.playMotion(i,axis:axis) }
+            }))
+            // Gear mate: spin with another component about each part's first
+            // reference axis (or its own Z axis).
+            func spinAxis(_ c:Component) -> Datum { c.referenceDatums.first(where:\.axis)?.datum ?? Datum(point:.zero,normal:V(0,0,1)) }
+            var gearTargets = [UIMenuElement]()
+            for (j,other) in model.parts.enumerated() where j != i && other.gear?.driver != part.id {
+                gearTargets.append(action(other.name) { e in
+                    let a = UIAlertController(title:"Gear mate",message:"Ratio: how many turns \(part.name) makes, in the opposite direction, per turn of \(other.name). Each part spins about its first reference axis, or its own Z axis.",preferredStyle:.alert)
+                    a.addTextField { $0.text = "1"; $0.keyboardType = .numbersAndPunctuation }
+                    a.addAction(UIAlertAction(title:"Mate",style:.default) { [weak a] _ in
+                        let ratio = Float((a?.textFields?.first?.text ?? "").replacingOccurrences(of:",",with:".")) ?? .nan
+                        var next = e.model
+                        guard next.gear(i,to:j,axis:spinAxis(part),driverAxis:spinAxis(other),ratio:ratio) else {
+                            e.alert("Enter a ratio from 0.01 to 100 (negative turns the same way)."); return
+                        }
+                        e.apply(next,select:i)
+                    })
+                    a.addAction(UIAlertAction(title:"Cancel",style:.cancel))
+                    e.present(a,animated:true)
+                })
+            }
+            if part.gear != nil {
+                options.append(action("Remove gear mate") { e in var next = e.model; next.parts[i].gear = nil; e.apply(next,select:i) })
+            } else if !gearTargets.isEmpty {
+                options.append(UIMenu(title:"Gear mate to",image:UIImage(systemName:"gearshape.2"),children:gearTargets))
+            }
+            if let cam = part.cam {
+                let detail = [cam.faces.map { "on "+$0 },cam.offset.map { "offset "+shown($0)+" "+sym }].compactMap { $0 }.joined(separator:" · ")
+                options.append(action("Remove cam mate"+(detail.isEmpty ? "" : " ("+detail+")")) { e in var next = e.model; next.parts[i].cam = nil; e.apply(next,select:i) })
+            } else if part.gear == nil {
+                let camTargets:[UIMenuElement] = model.parts.enumerated().compactMap { j,other -> UIMenuElement? in
+                    guard j != i, other.cam?.driver != part.id else { return nil }
+                    let dirs:[(String,V)] = [("+X",V(1,0,0)),("−X",V(-1,0,0)),("+Y",V(0,1,0)),("−Y",V(0,-1,0)),("+Z",V(0,0,1)),("−Z",V(0,0,-1))]
+                    func make(_ e:AssemblyEditor,_ dir:V,_ roller:Float?,_ feature:Int?,_ offset:Float) {
+                        var next = e.model
+                        guard next.cam(i,to:j,axis:spinAxis(other),direction:dir,roller:roller,feature:feature,offset:offset) else {
+                            e.alert("The follower must slide across the cam's spin axis (choose a direction perpendicular to it), a roller needs a radius from 0 to 1000 mm, and an offset needs a roller."); return
+                        }
+                        e.apply(next,select:i)
+                    }
+                    // Flat and roller followers riding on the whole part, or on
+                    // the faces of one feature (SolidWorks: the picked cam faces).
+                    func followers(_ feature:Int?) -> [UIMenuElement] {
+                        [UIMenu(title:"Flat-faced follower",children:dirs.map { name,dir in action("Slides "+name) { e in make(e,dir,nil,feature,0) } }),
+                         UIMenu(title:"Roller follower",children:dirs.map { name,dir in action("Slides "+name+"…") { e in
+                            let a = UIAlertController(title:"Roller follower",message:"Roller radius (\(e.sym)). Offset (\(e.sym)) moves the roller's line to the side of the cam's axis; 0 runs it through the axis.",preferredStyle:.alert)
+                            a.addTextField { $0.text = e.shown(5); $0.keyboardType = .numbersAndPunctuation; $0.placeholder = "Radius" }
+                            a.addTextField { $0.text = "0"; $0.keyboardType = .numbersAndPunctuation; $0.placeholder = "Offset" }
+                            a.addAction(UIAlertAction(title:"Mate",style:.default) { [weak a] _ in
+                                let fields = a?.textFields ?? []
+                                let offset = fields.count > 1 ? (e.typedLength(fields[1].text,empty:0) ?? .nan) : 0
+                                make(e,dir,e.typedLength(fields.first?.text) ?? .nan,feature,offset)
+                            })
+                            a.addAction(UIAlertAction(title:"Cancel",style:.cancel))
+                            e.present(a,animated:true)
+                        } })]
+                    }
+                    let lobes:[UIMenuElement] = other.features.indices.compactMap { k in
+                        let f = other.features[k]
+                        guard !f.isSketch, !f.isPlane, !f.suppressed, !f.cut else { return nil }
+                        return UIMenu(title:f.label ?? "Feature \(k+1)",children:followers(k))
+                    }
+                    return UIMenu(title:other.name,children:followers(nil)+(lobes.count > 1 ? [UIMenu(title:"Ride on one feature's faces",image:UIImage(systemName:"hand.point.up.left"),children:lobes)] : []))
+                }
+                if !camTargets.isEmpty { options.append(UIMenu(title:"Cam mate to",image:UIImage(systemName:"circle.dashed.inset.filled"),children:camTargets)) }
+            }
+        }
+        let refs = part.referenceDatums
+        if !part.fixed && !refs.isEmpty {
+            // Mate one of this component's reference axes/planes to another's.
+            var targets = [UIMenuElement]()
+            for (j,other) in model.parts.enumerated() where j != i {
+                let theirs = other.referenceDatums
+                guard !theirs.isEmpty else { continue }
+                targets.append(UIMenu(title:other.name,children:refs.flatMap { mine in
+                    theirs.filter { $0.axis == mine.axis }.flatMap { target -> [UIMenuElement] in
+                        let label = mine.name+" → "+target.name
+                        let kinds:[Mate.Kind] = mine.axis ? [.concentric] : [.coincident,.parallel]
+                        return kinds.map { kind in
+                            action(label+" · "+kind.rawValue) { e in
+                                var next = e.model
+                                guard next.constrain(i,to:j,by:Mate(kind:kind,moving:mine.datum,target:target.datum)) else {
+                                    e.alert("This mate conflicts with an existing constraint, changes the parent or creates a cycle."); return
+                                }
+                                e.apply(next,select:i,fit:true)
+                            }
+                        }
+                    }
+                }))
+            }
+            if !targets.isEmpty { options.append(UIMenu(title:"Mate reference geometry",image:UIImage(systemName:"scope"),children:targets)) }
+        }
         if part.parent == nil {
             options.append(action(part.fixed ? "Float" : "Fix") { e in
                 var next = e.model; next.parts[i].fixed.toggle(); e.apply(next,select:i)
@@ -282,15 +395,16 @@ final class AssemblyEditor: UIViewController, UIDocumentPickerDelegate {
     private func move(_ i:Int) {
         let local = model.parts[i].parent != nil
         let a = UIAlertController(title:"Move component",message:local ? "Offsets in the parent frame. Mates constrain motion." : "Offsets in assembly coordinates. Rotate about the part origin.",preferredStyle:.alert)
-        for label in ["X (mm)","Y (mm)","Z (mm)","Rotate X (°)","Rotate Y (°)","Rotate Z (°)"] {
+        for label in ["X (\(sym))","Y (\(sym))","Z (\(sym))","Rotate X (°)","Rotate Y (°)","Rotate Z (°)"] {
             a.addTextField { $0.placeholder = label; $0.keyboardType = .numbersAndPunctuation }
         }
         a.addAction(UIAlertAction(title:"Cancel",style:.cancel))
         a.addAction(UIAlertAction(title:"Move",style:.default) { [weak a] _ in
-            let v = a?.textFields?.map { field -> Float in
+            let v = (a?.textFields ?? []).enumerated().map { index,field -> Float in
+                if index < 3 { return self.typedLength(field.text,empty:0) ?? .nan }
                 let text = (field.text ?? "").replacingOccurrences(of:",",with:".")
                 return text.isEmpty ? 0 : Float(text) ?? .nan
-            } ?? []
+            }
             var next = self.model
             guard v.count == 6,v.allSatisfy({abs($0) <= 50000}),
                   next.move(i,by:V(v[0],v[1],v[2]),degrees:V(v[3],v[4],v[5])) else {
@@ -302,9 +416,9 @@ final class AssemblyEditor: UIViewController, UIDocumentPickerDelegate {
         present(a,animated:true)
     }
     private func linearPattern(_ i:Int) {
-        let a = UIAlertController(title:"Linear component pattern",message:"Copies include the selected component. Enter the offset to each next copy in assembly millimetres.",preferredStyle:.alert)
-        let defaults = ["3","20","0","0"]
-        for (index,label) in ["Copies (2–12)","X pitch (mm)","Y pitch (mm)","Z pitch (mm)"].enumerated() {
+        let a = UIAlertController(title:"Linear component pattern",message:"Copies include the selected component. Enter the offset to each next copy in \(DocumentUnits.current.length.rawValue).",preferredStyle:.alert)
+        let defaults = ["3",shown(20),"0","0"]
+        for (index,label) in ["Copies (2–12)","X pitch (\(sym))","Y pitch (\(sym))","Z pitch (\(sym))"].enumerated() {
             a.addTextField { field in
                 field.placeholder = label
                 field.text = defaults[index]
@@ -316,9 +430,9 @@ final class AssemblyEditor: UIViewController, UIDocumentPickerDelegate {
             let fields = a?.textFields ?? []
             guard fields.count == 4,
                   let count = Int(fields[0].text ?? ""),
-                  let x = Float((fields[1].text ?? "").replacingOccurrences(of:",",with:".")),
-                  let y = Float((fields[2].text ?? "").replacingOccurrences(of:",",with:".")),
-                  let z = Float((fields[3].text ?? "").replacingOccurrences(of:",",with:".")) else {
+                  let x = self.typedLength(fields[1].text),
+                  let y = self.typedLength(fields[2].text),
+                  let z = self.typedLength(fields[3].text) else {
                 self.alert("Enter a whole copy count and numeric X, Y, Z pitches.")
                 return
             }
@@ -338,8 +452,8 @@ final class AssemblyEditor: UIViewController, UIDocumentPickerDelegate {
         let axial = direction*dot(source.translation,direction)
         let pivot = length(source.translation-axial) < 0.01 ? source.translation-tangent*20 : axial
         let a = UIAlertController(title:"Circular component pattern",message:"Copies include the selected component. Enter an arc and center in assembly coordinates.",preferredStyle:.alert)
-        let defaults = ["4","360",String(format:"%.3f",pivot.x),String(format:"%.3f",pivot.y),String(format:"%.3f",pivot.z)]
-        for (index,label) in ["Copies (2–12)","Arc (degrees)","Center X (mm)","Center Y (mm)","Center Z (mm)"].enumerated() {
+        let defaults = ["4","360",shown(pivot.x),shown(pivot.y),shown(pivot.z)]
+        for (index,label) in ["Copies (2–12)","Arc (degrees)","Center X (\(sym))","Center Y (\(sym))","Center Z (\(sym))"].enumerated() {
             a.addTextField { field in
                 field.placeholder = label
                 field.text = defaults[index]
@@ -352,9 +466,9 @@ final class AssemblyEditor: UIViewController, UIDocumentPickerDelegate {
             guard fields.count == 5,
                   let count = Int(fields[0].text ?? ""),
                   let arc = Float((fields[1].text ?? "").replacingOccurrences(of:",",with:".")),
-                  let x = Float((fields[2].text ?? "").replacingOccurrences(of:",",with:".")),
-                  let y = Float((fields[3].text ?? "").replacingOccurrences(of:",",with:".")),
-                  let z = Float((fields[4].text ?? "").replacingOccurrences(of:",",with:".")) else {
+                  let x = self.typedLength(fields[2].text),
+                  let y = self.typedLength(fields[3].text),
+                  let z = self.typedLength(fields[4].text) else {
                 self.alert("Enter a whole copy count, arc and numeric center coordinates.")
                 return
             }
@@ -385,27 +499,130 @@ final class AssemblyEditor: UIViewController, UIDocumentPickerDelegate {
         let a = UIAlertController(title:"Mate components",message:"Choose how to align these surfaces.",preferredStyle:.alert)
         if first.cylinder != nil && pick.cylinder != nil {
             a.addAction(UIAlertAction(title:"Concentric",style:.default) { _ in self.mate(first,pick,.concentric) })
+            a.addAction(UIAlertAction(title:"Slot (slide along a direction)…",style:.default) { _ in self.askSlot(first,pick) })
         } else if first.cylinder == nil && pick.cylinder == nil {
-            a.addTextField { $0.placeholder = "Signed distance (mm)"; $0.keyboardType = .numbersAndPunctuation }
+            a.addTextField { $0.placeholder = "Distance (\(self.sym)) or angle (°)"; $0.keyboardType = .numbersAndPunctuation }
             a.addAction(UIAlertAction(title:"Coincident",style:.default) { _ in self.mate(first,pick,.coincident) })
             a.addAction(UIAlertAction(title:"Parallel",style:.default) { _ in self.mate(first,pick,.parallel) })
+            a.addAction(UIAlertAction(title:"Perpendicular",style:.default) { _ in self.mate(first,pick,.perpendicular) })
+            a.addAction(UIAlertAction(title:"Angle (degrees in the field)",style:.default) { [weak a] _ in
+                guard let text = a?.textFields?.first?.text,let degrees = Float(text.replacingOccurrences(of:",",with:".")),(0...180).contains(degrees) else {
+                    self.alert("Enter an angle from 0 to 180 degrees in the field.")
+                    return
+                }
+                self.mate(first,pick,.angle,gap:degrees)
+            })
+            a.addAction(UIAlertAction(title:"Width (centre between walls)",style:.default) { _ in
+                guard let m = self.model.parts[first.index].midplane(from:first.plane),
+                      let t = self.model.parts[pick.index].midplane(from:pick.plane) else {
+                    self.alert("Width needs a parallel wall opposite each picked face (a tab and a slot, for example).")
+                    return
+                }
+                self.mate(Pick(index:first.index,plane:m,cylinder:nil),Pick(index:pick.index,plane:t,cylinder:nil),.width)
+            })
+            // When a picked face has walls on both sides, offer the other pair.
+            let movingPart = model.parts[first.index], targetPart = model.parts[pick.index]
+            let auto = (movingPart.midplane(from:first.plane),targetPart.midplane(from:pick.plane))
+            func flipped(_ part:Component,_ face:Datum,_ current:Datum?) -> Datum? {
+                for prefer in [true,false] {
+                    if let d = part.midplane(from:face,facing:prefer), current.map({ length($0.point-d.point) > 0.01 }) ?? true { return d }
+                }
+                return current
+            }
+            let other = (flipped(movingPart,first.plane,auto.0),flipped(targetPart,pick.plane,auto.1))
+            if let m = other.0, let t = other.1, let am = auto.0, let at = auto.1,
+               length(m.point-am.point) > 0.01 || length(t.point-at.point) > 0.01 {
+                a.addAction(UIAlertAction(title:"Width (other walls)",style:.default) { _ in
+                    self.mate(Pick(index:first.index,plane:m,cylinder:nil),Pick(index:pick.index,plane:t,cylinder:nil),.width)
+                })
+            }
+            a.addAction(UIAlertAction(title:"Limit distance (min max in the field)",style:.default) { [weak a] _ in
+                let parts = (a?.textFields?.first?.text ?? "")
+                    .split(whereSeparator:{ $0 == " " || $0 == ";" || $0 == "/" }).compactMap { self.typedLength(String($0)) }
+                guard parts.count == 2, parts[0] <= parts[1], parts.allSatisfy({ abs($0) <= 50000 }) else {
+                    self.alert("Enter the minimum and maximum distance separated by a space, for example 5 20.")
+                    return
+                }
+                self.mate(first,pick,.limit,gap:parts[0],gapMax:parts[1])
+            })
             a.addAction(UIAlertAction(title:"Distance",style:.default) { [weak a] _ in
-                guard let text = a?.textFields?.first?.text,let gap = Float(text.replacingOccurrences(of:",",with:".")),abs(gap) <= 50000 else {
-                    self.alert("Enter a signed distance up to 50000 mm.")
+                guard let gap = self.typedLength(a?.textFields?.first?.text),abs(gap) <= 50000 else {
+                    self.alert("Enter a signed distance (up to 50 m).")
                     return
                 }
                 self.mate(first,pick,.distance,gap:gap)
             })
+        } else if let axis = first.cylinder, pick.cylinder == nil {
+            let radial = first.plane.point-axis.point
+            let radius = length(radial-axis.normal*dot(radial,axis.normal))
+            a.addAction(UIAlertAction(title:"Tangent",style:.default) { _ in self.mate(first,pick,.tangent,gap:radius,cylinderFirst:true) })
         } else {
-            alert("Pick two planar faces or two extruded cylindrical walls.")
+            alert("For Tangent, pick the cylindrical wall of the moving component first, then the flat face. Other mates need two flat faces or two cylindrical walls.")
             return
         }
         a.addAction(UIAlertAction(title:"Cancel",style:.cancel) { _ in self.first = nil; self.selection = nil; self.bars() })
         present(a,animated:true)
     }
-    private func mate(_ moving:Pick,_ target:Pick,_ kind:Mate.Kind,gap:Float = 0) {
+    /// Slot mate: the first pick's axis stays parallel to the second's and
+    /// may slide ± half the travel along X, Y or Z of the second part.
+    private func askSlot(_ moving:Pick,_ target:Pick) {
+        guard let axis = moving.cylinder, let centre = target.cylinder else { return }
+        let dirs = [("X",V(1,0,0)),("Y",V(0,1,0)),("Z",V(0,0,1))].filter { abs(dot($0.1,centre.normal)) < 1e-3 }
+        let a = UIAlertController(title:"Slot mate",message:"Total travel (\(sym)) centred on the second hole's axis, then the direction (in that part's coordinates).",preferredStyle:.alert)
+        a.addTextField { $0.text = self.shown(20); $0.keyboardType = .numbersAndPunctuation }
+        for (name,dir) in dirs {
+            a.addAction(UIAlertAction(title:"Along "+name,style:.default) { [weak a] _ in
+                let travel = self.typedLength(a?.textFields?.first?.text) ?? .nan
+                guard travel.isFinite, travel > 0, travel < 10000 else { self.alert("Enter a positive travel."); return }
+                var next = self.model
+                guard next.constrain(moving.index,to:target.index,by:Mate(kind:.slot,moving:axis,target:centre,gap:travel/2,along:dir)) else {
+                    self.alert("This mate conflicts with an existing constraint, changes the parent or creates a cycle."); return
+                }
+                self.apply(next,select:moving.index,fit:true)
+            })
+        }
+        a.addAction(UIAlertAction(title:"Cancel",style:.cancel))
+        present(a,animated:true)
+    }
+    /// Motion study: animate part i turning a full turn (geared parts
+    /// follow) over three seconds, then show the saved assembly again.
+    func playMotion(_ i:Int,axis:Plane) {
+        guard !busy, let frames = model.motionFrames(i,axis:axis,degrees:360,steps:90) else { alert("Motion needs a free (unmated, not fixed) component."); return }
+        busy = true
+        status.text = "Motion study…"
+        let parts = model.parts
+        worker.async { [weak self] in
+            let local = parts.map { $0.hidden ? [] : $0.features.rebuild() }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                var k = 0
+                Timer.scheduledTimer(withTimeInterval:1.0/30,repeats:true) { [weak self] timer in
+                    guard let self, k < frames.count else {
+                        timer.invalidate()
+                        self?.busy = false
+                        self?.refresh(fit:false)
+                        return
+                    }
+                    var faces = [Face]()
+                    for (p,pose) in frames[k].enumerated() {
+                        for face in local[p] {
+                            var t = face
+                            t.sourceID = face.sourceID ?? face.id
+                            t.id = p
+                            t.normal = pose.rotation.act(face.normal)
+                            t.points = face.points.map { pose.point($0) }
+                            faces.append(t)
+                        }
+                    }
+                    self.canvas.display(faces,boundaries:faces.boundaries(),volume:faces.volume,shading:SurfaceNormals(faces))
+                    k += 1
+                }
+            }
+        }
+    }
+    private func mate(_ moving:Pick,_ target:Pick,_ kind:Mate.Kind,gap:Float = 0,gapMax:Float? = nil,cylinderFirst:Bool = false) {
         var next = model
-        let mate = Mate(kind:kind,moving:moving.cylinder ?? moving.plane,target:target.cylinder ?? target.plane,gap:gap)
+        let mate = Mate(kind:kind,moving:moving.cylinder ?? moving.plane,target:cylinderFirst ? target.plane : target.cylinder ?? target.plane,gap:gap,gapMax:gapMax)
         guard next.constrain(moving.index,to:target.index,by:mate) else {
             alert("This mate conflicts with an existing constraint, changes the parent or creates a cycle. Remove conflicting mates from More.")
             return
@@ -418,9 +635,9 @@ final class AssemblyEditor: UIViewController, UIDocumentPickerDelegate {
         do {
             switch ext {
             case "csv": try model.billOfMaterials().write(to:file,atomically:true,encoding:.utf8)
-            case "stl":
+            case "stl","3mf":
                 guard !canvas.faces.isEmpty else { alert("Show a component before exporting."); return }
-                try canvas.faces.stl().write(to:file,options:.atomic)
+                try (ext == "stl" ? canvas.faces.stl() : canvas.faces.threeMF(name:file.deletingPathExtension().lastPathComponent)).write(to:file,options:.atomic)
             default: try JSONEncoder().encode(model).write(to:file,options:.atomic)
             }
             let controller = UIActivityViewController(activityItems:[file],applicationActivities:nil)
@@ -431,6 +648,42 @@ final class AssemblyEditor: UIViewController, UIDocumentPickerDelegate {
 
     #if DEBUG
     private var onRendered: (() -> Void)?
+    /// Device check: a geared pair; the motion study must move the driven
+    /// (off-centre) bar mid-animation and put it back afterwards.
+    static func checkMotion(from parent:UIViewController) {
+        let bar = [Feature(center:P(15,0),width:30,height:6,depth:5)]
+        var assy = Assembly(parts:[Component(name:"Driver",features:bar),Component(name:"Driven",features:bar),
+                                   Component(name:"Follower",features:[Feature(width:6,height:6,depth:5)])])
+        assy.parts[1].placement.translation = V(50,0,0)
+        assy.parts[2].placement.translation = V(0,10,0)
+        let z = Datum(point:.zero,normal:V(0,0,1))
+        guard assy.gear(1,to:0,axis:z,driverAxis:z,ratio:2) else { print("MeshWorks: motion check FAILED (gear)"); return }
+        guard assy.cam(2,to:0,axis:z,direction:V(0,1,0),roller:3) else { print("MeshWorks: motion check FAILED (cam)"); return }
+        let editor = AssemblyEditor(assy,url:nil)
+        func centre(_ e:AssemblyEditor,_ id:Int = 1) -> V {
+            let pts = e.canvas.faces.filter { $0.id == id }.flatMap(\.points)
+            return pts.reduce(V.zero,+)/Float(max(pts.count,1))
+        }
+        editor.onRendered = { [weak editor] in
+            guard let editor else { return }
+            editor.onRendered = nil
+            let start = centre(editor), camStart = centre(editor,2)
+            editor.playMotion(0,axis:.top)
+            var camPeak:Float = 0
+            for k in 1...30 { DispatchQueue.main.asyncAfter(deadline:.now()+Double(k)*0.1) { camPeak = max(camPeak,centre(editor,2).y-camStart.y) } }
+            DispatchQueue.main.asyncAfter(deadline:.now()+1.6) {
+                let mid = centre(editor)
+                DispatchQueue.main.asyncAfter(deadline:.now()+3) {
+                    let end = centre(editor)
+                    let camEnd = centre(editor,2)
+                    print("MeshWorks: cam check",camPeak > 20 && length(camEnd-camStart) < 0.05 ? "passed" : "FAILED","peak rise \(camPeak) returned \(length(camEnd-camStart))")
+                    let ok = length(mid-start) > 5 && length(end-start) < 0.01
+                    print("MeshWorks: motion check",ok ? "passed" : "FAILED","moved \(length(mid-start)) returned \(length(end-start))")
+                }
+            }
+        }
+        parent.present(UINavigationController(rootViewController:editor),animated:false)
+    }
     static func check(from parent:UIViewController) {
         let plate = Component(name:"Plate",features:[Feature()],fixed:true)
         var pin = Component(name:"Pin",features:[Feature(shape:.circle,width:8)])
@@ -443,6 +696,14 @@ final class AssemblyEditor: UIViewController, UIDocumentPickerDelegate {
                 editor.onRendered = nil
                 let ok = editor.model.parts[1].mates.count == 1 && editor.canvas.faces.count == 56 && editor.model.poses()?[1].translation.z == 10
                 print("MeshWorks: assembly check",ok ? "passed" : "failed")
+                // Document units: lengths typed in inches (or with a symbol).
+                let savedUnits = DocumentUnits.current
+                DocumentUnits.current.length = .inches
+                let typed = [editor.typedLength("2"),editor.typedLength("40 mm"),editor.typedLength("",empty:0)]
+                let hintInch = editor.sym
+                DocumentUnits.current = savedUnits
+                let unitsOK = typed[0].map { abs($0-50.8) < 1e-3 } == true && typed[1] == 40 && typed[2] == 0 && hintInch == "in"
+                print("MeshWorks: assembly units entry",unitsOK ? "passed" : "failed",typed)
                 editor.onRendered = { [weak editor] in
                     guard let editor else { return }
                     editor.onRendered = nil
